@@ -1185,6 +1185,18 @@ def main(argv):
 
     picker = Picker(push)
 
+    def pull():  # sessions finished on another device since its last sync show up without waiting for the timer
+        picker.syncing = True
+        try:
+            subprocess.run([ATUIN, "sync"], capture_output=True, timeout=60)
+            picker.refresh()
+        except (subprocess.SubprocessError, OSError):
+            pass
+        finally:
+            picker.syncing = False
+        push(None)  # redraw the session list if it's open; Home's watcher picks up the new status itself
+    threading.Thread(target=pull, daemon=True).start()
+
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             line = self.rfile.readline().decode()
@@ -1230,6 +1242,7 @@ def configs_status():
 def sessions_status(picker):
     """One line for Home: thread count, and when Atuin last synced (its meta.db, read-only)."""
     n = f"{len(picker.by_id)} threads"
+    if getattr(picker, "syncing", False): return n + " · ↻ syncing…"
     try:
         db = sqlite3.connect("file:" + os.path.expanduser("~/.atuin/data/meta.db") + "?mode=ro", uri=True)
         at = when(db.execute("select value from meta where key = 'last_sync_time'").fetchone()[0].replace("Z", "+00:00"))

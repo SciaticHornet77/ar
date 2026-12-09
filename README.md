@@ -94,6 +94,10 @@ settings still apply.
 
 Every key can be changed in Options > Shortcuts.
 
+Each time it opens, `ar` pulls from sync in the background (`atuin sync`; Home shows
+"↻ syncing…") and refreshes the list when that's done. So a session finished on another device
+shows up as soon as that device has synced, without waiting for this device's sync timer.
+
 If a session was continued on two devices separately, `ar` offers to continue from the other
 device's latest version (switching in place when possible, otherwise forking), or to keep this
 device's version.
