@@ -166,6 +166,28 @@ agent-config resolve claude/CLAUDE.md mine|theirs
 ./test-agent-config.sh      # two fake devices, touches nothing real
 ```
 
+## Uninstall
+
+**Options › Uninstall ar…** (always the last row), or `atuin-ar --uninstall`. It removes what the
+installer set up for this copy of `ar`: the commands in `~/.local/bin`, the `ar` alias or function
+in your shells (each edited shell file is backed up as `*.before-ar-uninstall`), agent-config's
+15-minute sync timer, and the program files in `~/.local/share/atuin-ar`. A git checkout is left
+for you to delete.
+
+Then you choose what happens to your settings and data:
+
+| Choice | Removes |
+|---|---|
+| Remove ar, keep my settings and data (recommended) | Nothing else: reinstalling picks up where you left off |
+| Remove ar and its settings on this device | Also `ar`'s options and device names, and agent-config's settings, sync log and backups |
+| Choose what to remove… | Each item, switched between keep and remove |
+
+Synced data, meaning hidden-session marks and the configs and skills agent-config stores, can only
+be removed through **Choose what to remove…**, after a second confirmation, because it's deleted for
+every device. Before anything is removed you see the full list of what goes and what stays, and
+can still cancel. Atuin and your sessions, your agents' own configs and skills, and fzf are never
+touched.
+
 ## How it stays fast
 
 While open, `ar` keeps one process holding the session list in memory and answers each

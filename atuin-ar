@@ -121,15 +121,15 @@ def assign_key(opts, action, key):
 # Hidden threads: one key per thread in Atuin's key-value store (namespace "ar"), so hiding syncs
 # to every device and two devices hiding different threads never overwrite each other.
 def load_hidden():
-    r = subprocess.run([ATUIN, "kv", "list", "-n", "ar"], capture_output=True, text=True)
+    r = subprocess.run([ATUIN, "kv", "list", "-n", "ar"], capture_output=True, stdin=subprocess.DEVNULL, text=True)
     return {k[7:] for k in r.stdout.split() if k.startswith("hidden/")}
 
 def set_hidden(tid, hide):
     if hide:
-        subprocess.run([ATUIN, "kv", "set", "-n", "ar", "-k", "hidden/" + tid, "1"], capture_output=True)
+        subprocess.run([ATUIN, "kv", "set", "-n", "ar", "-k", "hidden/" + tid, "1"], capture_output=True, stdin=subprocess.DEVNULL)
     else:
-        subprocess.run([ATUIN, "kv", "delete", "-n", "ar", "hidden/" + tid], capture_output=True)
-    threading.Thread(target=lambda: subprocess.run([ATUIN, "sync"], capture_output=True), daemon=True).start()
+        subprocess.run([ATUIN, "kv", "delete", "-n", "ar", "hidden/" + tid], capture_output=True, stdin=subprocess.DEVNULL)
+    threading.Thread(target=lambda: subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL), daemon=True).start()
 
 def unbound(k, screen):
     """fzf's own enter and esc (accept, abort) would leave ar: turn them off where no action on this screen uses them."""
@@ -204,7 +204,7 @@ def refresh_pi_models():
         pass  # no cache yet
     if not shutil.which("pi"): return
     try:
-        out = subprocess.run(["pi", "--list-models"], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run(["pi", "--list-models"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return
     rows = [ln.split() for ln in out.splitlines()[1:] if len(ln.split()) >= 5]  # provider model context max-out thinking
@@ -266,6 +266,9 @@ DESCRIPTIONS = {
                   "session itself is never touched.",
     "keys": "Change any shortcut, on Home, in AI sessions and in Configs & skills. Picking a key another "
             "action on the same screen already uses swaps the two, so no key does two things.",
+    "uninstall": "Remove ar from this device: its commands, the `ar` shortcut in your shells and agent-config's "
+                 "sync timer. Next you choose what happens to your settings and synced data, and see "
+                 "everything before anything is removed. Atuin and your sessions are never touched.",
     "defaults": "Put every option and shortcut back to its default. Device names and Atuin's own settings "
                 "are not touched.",
 }
@@ -531,7 +534,7 @@ def fts(text, prefix):
 def cli_search(text):
     """Atuin's own search command: whole words only, but gives the matching passage."""
     out = subprocess.run([ATUIN, "threads", "search", "--style", "json", "--limit", "0", "--", text],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, stdin=subprocess.DEVNULL, text=True).stdout
     try:
         return {r["session"]["atuin_id"]: (-r.get("score", 0), (r.get("preview") or {}).get("text", ""))
                 for r in json.loads(out or "[]")}
@@ -587,7 +590,7 @@ class Picker:
             self.state.update(self.opts["state"])
         self.here = here_id()
         self.cwd = os.getcwd()
-        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         self.repo = r.stdout.strip() if r.returncode == 0 else None
         self.pi_refresh = threading.Thread(target=refresh_pi_models, daemon=True)
         if push: self.pi_refresh.start()
@@ -599,7 +602,7 @@ class Picker:
 
     def refresh(self):
         try:
-            r = subprocess.run([ATUIN, "threads", "list", "--style", "json"], capture_output=True, text=True)
+            r = subprocess.run([ATUIN, "threads", "list", "--style", "json"], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         except OSError as e:
             r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode != 0:
@@ -773,7 +776,8 @@ class Picker:
                 row("group:resume", "Resuming  ›"),
                 row("group:list", "Thread list  ›"),
                 row("keys", "Shortcuts  ›"),
-                row("defaults", "Restore defaults")]
+                row("defaults", "Restore defaults"),
+                row("uninstall", "Uninstall ar…")]  # always the last row
 
     def model_choices(self, harness):
         if harness == "pi" and not os.path.exists(PI_CACHE) and self.pi_refresh.is_alive():
@@ -871,13 +875,16 @@ class Picker:
         if cmd == "pick": self.pick(args[0], args[1]); return "\n".join(self.items(args[0]))
         if cmd == "enter":  # a model row or Shortcuts opens its own list, others change in place
             kind, row = args[0], args[1].strip()
-            if row.startswith(("model:", "group:")) or row in ("keys", "fmt") or (kind == "keys" and row != "keys-defaults"):
+            if row.startswith(("model:", "group:")) or row in ("keys", "fmt", "uninstall") or (kind == "keys" and row != "keys-defaults"):
                 return "accept"
             if kind.startswith("key:"):
                 self.pick(kind, row); return "accept"
             self.pick(args[0], args[1])
             return "reload-sync(" + shell_ask("items\\t" + args[0]) + ")"
         if cmd == "describe": return describe(args[1], args[-1], args[0], self)
+        if cmd == "uninstalled":  # after a pop-up menu: close ar if it was just uninstalled
+            m = uninstall_marker()
+            return "abort" if m and os.path.exists(m) else ""
         if cmd == "effort":  # the model menu's right-hand panel
             h, m = args[0][6:], args[1].strip()
             cur, on = self.effort_of(h, m), self.side.get(args[0]) == "right"
@@ -990,6 +997,8 @@ def one_menu(kind):
     """Show one menu; return the menu to switch to, or None to go back to the list."""
     if kind == "fmt":
         return format_editor()
+    if kind == "uninstall":
+        return uninstall()
     opts = load_options()
     switch, hint = menu_keys(opts), menu_hint(opts)
     common = ["fzf", "--height=~50%", "--layout=reverse", "--border=rounded", "--prompt=> ",
@@ -1038,11 +1047,172 @@ def one_menu(kind):
         return "opt:resume" if model else "options" if kind == "keys" or kind.startswith("opt:") else None
     key, _, picked = p.stdout.partition("\n")
     picked = picked.strip()
-    if not key and (picked.startswith("model:") or picked in ("keys", "fmt")): return picked  # open that list
+    if not key and (picked.startswith("model:") or picked in ("keys", "fmt", "uninstall")): return picked  # open that list
     if not key and picked.startswith("group:"): return "opt:" + picked[6:]
     if not key and kind == "keys": return "key:" + picked
     nxt = switch.get(key)
     return None if nxt == kind else nxt
+
+# --- Uninstall: from Options (its last row) or `atuin-ar --uninstall` ----------------------------
+# Removes only what ar's installer set up that points at this copy of ar, so another install
+# (a different checkout, say) is left alone. Atuin, sessions, agents' own configs and fzf are
+# never touched; settings and synced data go only when chosen, after a summary and confirmation.
+HERE = os.path.dirname(os.path.realpath(__file__))
+ALIAS_LINE = re.compile(r"^alias ar='[^']*atuin-ar'\s*$")
+
+def uninstall_marker():
+    """A file in this run's private folder saying ar was just uninstalled, so the list closes."""
+    sock = os.environ.get("AR_SOCK")
+    return os.path.join(os.path.dirname(sock), "uninstalled") if sock else None
+
+def points_here(path):
+    return os.path.realpath(path).startswith(HERE + os.sep)
+
+def program_parts():
+    """[(what, how, path)] the installer set up for this copy of ar."""
+    home, parts = os.path.expanduser("~"), []
+    for n in ("atuin-ar", "atuin-ai-sessions", "agent-config", "atuin-agent-config"):
+        p = os.path.join(home, ".local/bin", n)
+        if os.path.islink(p) and points_here(p):
+            parts.append((f"the {n} command (~/.local/bin/{n})", "file", p))
+    fish = os.path.join(home, ".config/fish/functions/ar.fish")
+    if os.path.islink(fish) and points_here(fish):
+        parts.append(("the ar function for fish", "file", fish))
+    for rc in (".bashrc", ".zshrc"):
+        p = os.path.join(home, rc)
+        try:
+            lines = open(p).read().splitlines()
+        except OSError:
+            continue
+        if any(ALIAS_LINE.match(ln) and points_here(ln.split("'")[1]) for ln in lines):
+            parts.append((f"the ar alias in ~/{rc}", "alias", p))
+    plist = os.path.join(home, "Library/LaunchAgents/local.agent-config.plist")
+    if os.path.exists(plist):
+        import plistlib
+        try:
+            prog = plistlib.load(open(plist, "rb"))["ProgramArguments"][0]
+        except Exception:
+            prog = ""
+        if prog and points_here(prog):
+            parts.append(("agent-config's 15-minute sync (launchd)", "launchd", plist))
+    unit = os.path.join(home, ".config/systemd/user/agent-config.service")
+    try:
+        prog = re.search(r"^ExecStart=(\S+)", open(unit).read(), re.M).group(1)
+    except (OSError, AttributeError):
+        prog = ""
+    if prog and points_here(prog):
+        parts.append(("agent-config's 15-minute sync (systemd)", "systemd", unit))
+    if HERE == os.path.realpath(os.path.join(home, ".local/share/atuin-ar")):
+        parts.append(("the program files (~/.local/share/atuin-ar)", "dir", HERE))
+    return parts
+
+def kv_keys(ns):
+    r = subprocess.run([ATUIN, "kv", "list", "-n", ns], capture_output=True, stdin=subprocess.DEVNULL, text=True)
+    return [k for k in r.stdout.splitlines() if k.strip()] if r.returncode == 0 else []  # names may have spaces
+
+def data_parts():
+    """[(id, what, path or namespace, synced)] of the settings and data that exist here."""
+    home, out = os.path.expanduser("~"), []
+    for i, what, rel in (("ar", "ar's options and device names", ".config/atuin-ar"),
+                         ("ac", "agent-config's device name and per-device file list", ".config/agent-config"),
+                         ("acstate", "agent-config's sync log and backups (files as they were before sync changed them)",
+                          ".local/state/agent-config")):
+        if os.path.exists(os.path.join(home, rel)):
+            out.append((i, f"{what}  ~/{rel}", os.path.join(home, rel), False))
+    for i, what, ns in (("kv-ar", "hidden-session marks", "ar"),
+                        ("kv-ac", "the configs and skills agent-config stores", "agent-config")):
+        n = len(kv_keys(ns))
+        if n:
+            out.append((i, f"{what}, in Atuin's sync for all your devices ({n} entries)", ns, True))
+    return out
+
+def uninstall():
+    """The uninstall flow. Returns the menu to go back to (None when done or nothing to do)."""
+    tty = open("/dev/tty")
+    def pause(msg):
+        print(msg + "\n\nPress Enter to close.", flush=True); tty.readline()
+    parts, data = program_parts(), data_parts()
+    git = os.path.isdir(os.path.join(HERE, ".git"))
+    if not parts:
+        pause(f"Nothing ar's installer set up points at this copy of ar ({HERE}), so there's nothing "
+              "to uninstall here." + (" It's a git checkout: delete the folder to remove it." if git else ""))
+        return "options" if os.environ.get("AR_SOCK") else None
+    never = ("Never touched: Atuin and your sessions, your agents' own configs and skills (~/.claude, "
+             "~/.codex, ~/.pi), fzf.")
+    local = [d for d in data if not d[3]]
+    how = choose("Uninstall ar", [
+        ("Remove ar, keep my settings and data (recommended)", "keep"),
+        ("Remove ar and its settings on this device", "local"),
+        ("Choose what to remove…", "pick"),
+        ("Cancel", "cancel")],
+        header="Removes " + ", ".join(p[0] for p in parts) + ".\n" + never)
+    if how in (None, "cancel"):
+        return "options" if os.environ.get("AR_SOCK") else None
+    if how == "keep":
+        drop = []
+    elif how == "local":
+        drop = local
+    else:  # pick: each item is kept until Enter switches it to remove
+        marked = set()
+        while True:
+            rows = [("Continue  →", "go")] + [(("✕ remove   " if d[0] in marked else "  keep     ") + d[1], d[0])
+                                              for d in data] + [("Cancel", "cancel")]
+            c = choose("Uninstall ar › what to remove", rows,
+                       header="Enter switches an item between keep and remove. Everything starts as keep.")
+            if c in (None, "cancel"):
+                return "options" if os.environ.get("AR_SOCK") else None
+            if c == "go":
+                break
+            marked ^= {c}
+        drop = [d for d in data if d[0] in marked]
+    if any(d[3] for d in drop):  # synced data: a second, separate confirmation
+        sure = choose("Delete from sync for ALL your devices?", [
+            ("No, keep it in sync (my other devices still use it)", "no"),
+            ("Yes, delete it for every device", "yes")],
+            header="\n".join(d[1] for d in drop if d[3]) + "\nYour other devices lose this too. It can't be undone.")
+        if sure != "yes":
+            drop = [d for d in drop if not d[3]]
+    keep = [d for d in data if d not in drop]
+    summary = ("Will remove:\n" + "".join(f"  • {p[0]}\n" for p in parts) + "".join(f"  • {d[1]}\n" for d in drop)
+               + ("Will keep:\n" + "".join(f"  • {d[1]}\n" for d in keep) if keep else "")
+               + (f"This git checkout stays: {HERE}\n" if git else "") + never)
+    if choose("Uninstall ar?", [("Uninstall", "go"), ("Cancel", "cancel")], header=summary) != "go":
+        return "options" if os.environ.get("AR_SOCK") else None
+
+    done = []
+    def step(what, fn):
+        try:
+            fn(); done.append("✓ removed " + what)
+        except Exception as e:  # keep going: one failure shouldn't leave the rest half-done
+            done.append(f"✕ {what}: {e}")
+    def unalias(path):
+        shutil.copy2(path, path + ".before-ar-uninstall")
+        lines = open(path).read().splitlines(keepends=True)
+        open(path, "w").writelines(ln for ln in lines if not ALIAS_LINE.match(ln.rstrip("\n")))
+    def launchd(path):
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/local.agent-config"], capture_output=True, stdin=subprocess.DEVNULL)
+        os.remove(path)
+    def systemd(unit):
+        subprocess.run(["systemctl", "--user", "disable", "--now", "agent-config.timer"], capture_output=True, stdin=subprocess.DEVNULL)
+        for f in (unit, unit[:-len(".service")] + ".timer"):
+            if os.path.exists(f): os.remove(f)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, stdin=subprocess.DEVNULL)
+    def kv_clear(ns):
+        keys = kv_keys(ns)
+        for i in range(0, len(keys), 100):
+            subprocess.run([ATUIN, "kv", "delete", "-n", ns] + keys[i:i + 100], check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL, timeout=120)  # so the other devices get it
+    run = {"file": os.remove, "alias": unalias, "launchd": launchd, "systemd": systemd, "dir": shutil.rmtree}
+    for what, kind, path in sorted(parts, key=lambda p: p[1] == "dir"):  # the program's own folder last
+        step(what, lambda: run[kind](path))
+    for i, what, where, synced in drop:
+        step(what, (lambda: kv_clear(where)) if synced else (lambda: shutil.rmtree(where)))
+    m = uninstall_marker()
+    if m: open(m, "w").close()
+    pause("\n".join(done) + ("\n\nar is uninstalled." if not any(d.startswith("✕") for d in done)
+                             else "\n\nSome steps failed (above); the rest is removed.")
+          + " Open a new shell so the `ar` shortcut is gone there too." + (f"\nThe git checkout is still at {HERE}." if git else ""))
+    return None
 
 def choose(label, items, header=""):
     """A one-off list (label<TAB>value rows shown by label); returns the value or None."""
@@ -1105,7 +1275,7 @@ def settle_branch(args):
     so this check is read-only."""
     if any(a in args for a in ("--in", "--fork", "--as-is", "--switch")):
         return args
-    p = subprocess.run(args[:2] + ["--print"] + args[2:], capture_output=True, text=True)
+    p = subprocess.run(args[:2] + ["--print"] + args[2:], capture_output=True, stdin=subprocess.DEVNULL, text=True)
     if p.returncode == 0 or AS_IS_NOTE not in p.stderr:
         return args  # resumable, or an error the menu can't help with: Atuin shows it
     note = p.stderr
@@ -1143,7 +1313,7 @@ def settle_branch(args):
         return args[:2] + ["--as-is"] + args[2:]
     if how == "switch":
         # Switch while ar is on screen; if Atuin refuses, fork from the same branch instead.
-        p = subprocess.run(args[:2] + ["--print", "--switch"] + branch + args[2:], capture_output=True, text=True)
+        p = subprocess.run(args[:2] + ["--print", "--switch"] + branch + args[2:], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         if p.returncode == 0:
             return args
         if not sel and switch.group(2).startswith("@"):
@@ -1202,6 +1372,8 @@ def remove_stale():
 def main(argv):
     if argv[:1] == ["--menu"]:
         popup(argv[1]); return 0
+    if argv[:1] == ["--uninstall"]:
+        uninstall(); return 0
     # `atuin ai-sessions …`: Atuin runs atuin-<name> from PATH for commands it doesn't have.
     direct = os.path.basename(sys.argv[0]) == "atuin-ai-sessions"
     if direct and argv[:1] == ["sync"]:
@@ -1230,7 +1402,7 @@ def main(argv):
     def pull():  # sessions finished on another device since its last sync show up without waiting for the timer
         picker.syncing = True
         try:
-            subprocess.run([ATUIN, "sync"], capture_output=True, timeout=60)
+            subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
             picker.refresh()
         except (subprocess.SubprocessError, OSError):
             pass
@@ -1259,7 +1431,8 @@ def main(argv):
                 screen = hub(picker, os.path.join(tmp, "hub.sock"), key, env)
             elif screen == "options":
                 popup("options")
-                screen = "hub"
+                m = uninstall_marker()
+                screen = "quit" if m and os.path.exists(m) else "hub"
             elif screen == "configs":
                 screen = configs(picker.opts)
             else:
@@ -1358,6 +1531,7 @@ def sessions(picker, query, refresh, fzf_sock, env):
     while True:  # back here when a chooser after Enter is cancelled
         k = keys(picker.opts)
         def act(name): return f"become(printf '{name}\\t%s\\t%s\\n' {{1}} {{q}})"
+        closed = "transform(" + shell_ask("uninstalled") + ")"  # abort when a menu uninstalled ar
         fzf = subprocess.run(
             ["fzf", "--read0", "--ansi", "--layout=reverse", "--gap", "--highlight-line",
              "--delimiter=\t", "--with-nth=2..", "--no-sort", "--disabled", "--query", query,
@@ -1375,9 +1549,9 @@ def sessions(picker, query, refresh, fzf_sock, env):
              "--preview", f"{ATUIN} threads show {{1}} --style plain",
              "--preview-window=right,55%,wrap" + ("" if picker.opts["preview"] else ",hidden"),
              "--bind", k["sessions.inspect"] + ":toggle-preview", "--bind=ctrl-g:ignore",
-             "--bind", f"{k['sessions.sort']}:execute({ME} --menu sort)+" + refresh,
-             "--bind", f"{k['sessions.filter']}:execute({ME} --menu filter)+" + refresh,
-             "--bind", f"{k['sessions.options']}:execute({ME} --menu options)+" + refresh,
+             "--bind", f"{k['sessions.sort']}:execute({ME} --menu sort)+{closed}+" + refresh,
+             "--bind", f"{k['sessions.filter']}:execute({ME} --menu filter)+{closed}+" + refresh,
+             "--bind", f"{k['sessions.options']}:execute({ME} --menu options)+{closed}+" + refresh,
              "--bind", k["sessions.refresh"] + ":execute-silent(" + shell_ask("refresh") + ")+" + refresh,
              "--bind", k["sessions.reset"] + ":execute-silent(" + shell_ask("reset") + ")+" + refresh]
             + unbound(k, "sessions"),
