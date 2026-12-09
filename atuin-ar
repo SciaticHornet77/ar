@@ -1,0 +1,1323 @@
+#!/usr/bin/python3 -IS
+"""ar: a richer picker for Atuin threads, resumed through `atuin resume <id>`
+(so sync catch-up and [threads.resume] model overrides still apply).
+
+  atuin-ar                         Home: AI sessions, Configs & skills, Options
+  atuin-ar [query]                 straight to AI sessions with this search
+  atuin ar                         the same Home, through Atuin
+  atuin ai-sessions [query]        straight to AI sessions
+  atuin ai-sessions sync           sync threads (atuin sync)
+  atuin-ar --print [--q QUERY]     print the rows without fzf (for checking)
+
+While the picker is open, this process stays resident and serves fzf over a private
+Unix socket: each keystroke is one `nc` round trip to data already in memory, not a
+fresh Python start. Matching passages are looked up in the background and pushed into
+fzf when ready. Keys: ctrl-s sort, ctrl-f filter, ctrl-t options, ctrl-x reset,
+ctrl-r refresh the thread list.
+"""
+import json, os, re, secrets, shlex, shutil, signal, socket, socketserver, sqlite3, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timedelta
+
+ATUIN = os.path.expanduser("~/.local/bin/atuin")
+ME = os.path.realpath(__file__)
+def _devices():
+    """Device names live outside the repo, in ~/.config/atuin-ar/devices.json:
+    {"<last 8 hex of an Atuin host ID>": ["Name", <ANSI colour, e.g. 36>]}."""
+    try:
+        with open(os.path.expanduser("~/.config/atuin-ar/devices.json")) as f:
+            return {k: tuple(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        return {}
+DEVICES = _devices()
+AGENTS = {"claude-code": "Claude", "pi": "Pi", "codex": "Codex", "opencode": "opencode", "copilot": "Copilot",
+          "grok": "Grok", "hermes": "Hermes", "kiro": "Kiro", "omp": "omp", "vibe": "Vibe"}
+BINARY = {"claude-code": "claude"}  # agents whose command isn't their harness name
+TEMPLATE_KEY = {"claude-code": "claude"}  # their key in Atuin's [threads.resume]
+JUNK_TITLE = re.compile(r"^\[?the conversation before this is too long")
+LIVE = timedelta(minutes=3)
+
+SORTS = {  # menu label -> (key, newest/biggest first)
+    "Last active": (lambda t: t["updated_at"], True),
+    "Started": (lambda t: t["started_at"], True),
+    "Most messages": (lambda t: t.get("message_count", 0), True),
+    "Most tokens": (lambda t: tokens(t), True),
+    "Title A-Z": (lambda t: t["_title"].lower(), False),
+    "Device": (lambda t: (t["_device"], t["updated_at"]), False),
+    "Agent": (lambda t: (t["_agent"], t["updated_at"]), False),
+}
+AGES = {"Today": 1, "Last 7 days": 7, "Last 30 days": 30}
+DEFAULT = {"sort": "Last active", "devices": [], "agents": [], "age": None,
+           "live": False, "tiny": False, "place": None}
+
+# --- options (ctrl-t), kept in ~/.config/atuin-ar/options.json ---------------------------
+OPTIONS_FILE = os.path.expanduser("~/.config/atuin-ar/options.json")
+OPTION_DEFAULTS = {"showhidden": False, "start": "hub", "clock": "24", "times": "both", "datestyle": "short", "timefmt": "%b %-d, %H:%M", "agent": "same", "sync": True, "remember": False, "reply": True, "preview": False}
+
+# --- Home: ar's sections. A new section is one row here and one branch in main() ----------
+AGENT_CONFIG = shutil.which("agent-config") or os.path.expanduser("~/.local/bin/agent-config")
+HAS_CONFIGS = os.access(AGENT_CONFIG, os.X_OK)  # Configs & skills only shows with agent-config installed
+SECTIONS = [("sessions", "AI sessions", "Resume, fork and search your agent threads"),
+            ("configs", "Configs & skills", "Settings and skills synced between your devices"),
+            ("options", "Options", "How ar behaves, where it starts, its shortcuts")]
+SECTIONS = [s for s in SECTIONS if s[0] != "configs" or HAS_CONFIGS]
+START_CHOICES = {"hub": "Home", "sessions": "AI sessions", "configs": "Configs & skills"}
+if not HAS_CONFIGS: del START_CHOICES["configs"]
+
+# --- shortcuts: every one can be changed in Options > Shortcuts ---------------------------
+KEY_ACTIONS = [  # id, where, what it does, default key
+    ("hub.open", "Home", "Open the section", "enter"),
+    ("hub.quit", "Home", "Quit ar", "q"),
+    ("back", "Sessions, Configs", "Back to Home", "esc"),
+    ("sessions.resume", "AI sessions", "Resume", "enter"),
+    ("sessions.resume_as", "AI sessions", "Resume as... (agent, model)", "alt-enter"),
+    ("sessions.fork", "AI sessions", "Fork", "ctrl-k"),
+    ("sessions.copy", "AI sessions", "Copy the resume command", "ctrl-y"),
+    ("sessions.inspect", "AI sessions", "Details pane", "ctrl-o"),
+    ("sessions.sort", "AI sessions", "Sort menu", "ctrl-s"),
+    ("sessions.filter", "AI sessions", "Filter menu", "ctrl-f"),
+    ("sessions.options", "AI sessions", "Options menu", "ctrl-t"),
+    ("sessions.refresh", "AI sessions", "Reload threads", "ctrl-r"),
+    ("sessions.reset", "AI sessions", "Reset sort and filters", "ctrl-x"),
+    ("sessions.hide", "AI sessions", "Hide / unhide the thread", "ctrl-d"),
+    ("sessions.showhidden", "AI sessions", "Show or hide hidden threads", "ctrl-h"),
+    ("configs.edit", "Configs & skills", "Edit the file", "enter"),
+    ("configs.sync", "Configs & skills", "Sync now", "ctrl-s"),
+    ("configs.refresh", "Configs & skills", "Refresh", "ctrl-r"),
+]
+KEY_DEFAULTS = {a: k for a, _, _, k in KEY_ACTIONS}
+KEY_WHAT = {a: w for a, _, w, _ in KEY_ACTIONS}
+
+def keys(opts):
+    return dict(KEY_DEFAULTS, **opts.get("keys", {}))
+
+def screens_of(action):
+    return {"sessions", "configs"} if action == "back" else {action.split(".")[0]}
+
+def key_choices(action):
+    """Keys an action can take. Screens with a search box can't use plain letters (they type);
+    Home has none. Ctrl+C always quits; Ctrl+I/J/M are tab and enter in a terminal. Ctrl+H works where
+    Backspace sends DEL (0x7f, as on macOS and most modern terminals)."""
+    ks = ["enter", "esc", "tab", "shift-tab", "alt-enter"] + ["ctrl-" + c for c in "abdefghklnopqrstuvwxyz"] \
+        + ["alt-" + c for c in "abcdefghijklmnopqrstuvwxyz"] + ["f%d" % i for i in range(1, 13)]
+    if action.startswith("hub."):
+        ks += list("abcdefghijklmnopqrstuvwxyz") + ["space"]
+    if action in ("sessions.sort", "sessions.filter", "sessions.options"):
+        ks = [k for k in ks if k not in ("enter", "esc", "tab")]  # they also switch between the menus
+    return ks
+
+def assign_key(opts, action, key):
+    """Give action this key; an action on the same screen that had it takes action's old key."""
+    cur = keys(opts)
+    new = dict(cur)
+    for b, k in cur.items():
+        if b != action and k == key and screens_of(b) & screens_of(action):
+            new[b] = cur[action]
+    new[action] = key
+    opts["keys"] = {a: k for a, k in new.items() if KEY_DEFAULTS[a] != k}
+
+# Hidden threads: one key per thread in Atuin's key-value store (namespace "ar"), so hiding syncs
+# to every device and two devices hiding different threads never overwrite each other.
+def load_hidden():
+    r = subprocess.run([ATUIN, "kv", "list", "-n", "ar"], capture_output=True, text=True)
+    return {k[7:] for k in r.stdout.split() if k.startswith("hidden/")}
+
+def set_hidden(tid, hide):
+    if hide:
+        subprocess.run([ATUIN, "kv", "set", "-n", "ar", "-k", "hidden/" + tid, "1"], capture_output=True)
+    else:
+        subprocess.run([ATUIN, "kv", "delete", "-n", "ar", "hidden/" + tid], capture_output=True)
+    threading.Thread(target=lambda: subprocess.run([ATUIN, "sync"], capture_output=True), daemon=True).start()
+
+def unbound(k, screen):
+    """fzf's own enter and esc (accept, abort) would leave ar: turn them off where no action on this screen uses them."""
+    used = {v for a, v in k.items() if screen in screens_of(a)}
+    return [x for n in ("enter", "esc") if n not in used for x in ("--bind", n + ":ignore")]
+
+def load_options():
+    try:
+        with open(OPTIONS_FILE) as f:
+            return dict(OPTION_DEFAULTS, **json.load(f))
+    except (OSError, ValueError):
+        return dict(OPTION_DEFAULTS)
+
+def save_options(opts):
+    os.makedirs(os.path.dirname(OPTIONS_FILE), exist_ok=True)
+    tmp = OPTIONS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(opts, f, indent=1)
+    os.replace(tmp, OPTIONS_FILE)
+
+def installed_agents():
+    return [h for h in AGENTS if shutil.which(BINARY.get(h, h))]
+
+def atuin_model(harness):
+    """The --model in Atuin's [threads.resume] template for this agent, if any.
+    shortcut: a line regex, not a TOML parser (Python 3.9 has none); fine for one-line templates."""
+    try:
+        with open(os.path.expanduser("~/.atuin/config.toml")) as f:
+            text = f.read()
+    except OSError:
+        return None
+    key = TEMPLATE_KEY.get(harness, harness)
+    m = re.search(r"^\s*" + re.escape(key) + r"\s*=\s*[\"'].*?--model[= ]+([^\s\"']+)", text, re.M)
+    return m.group(1) if m else None
+
+# Models offered per agent: the provider's current models plus any seen in that agent's threads.
+# shortcut: Claude Code has no command that lists models, so Anthropic's are listed here; update with new releases.
+ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+PI_CACHE = os.path.expanduser("~/.cache/atuin-ar/pi-models.txt")
+
+def codex_models():
+    """What Codex's own /model list shows, from the cache Codex keeps for this account."""
+    try:
+        with open(os.path.expanduser("~/.codex/models_cache.json")) as f:
+            models = json.load(f).get("models", [])
+        return [m["slug"] for m in sorted(models, key=lambda m: m.get("priority", 999))
+                if m.get("visibility") == "list" and m.get("slug")]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+def pi_models():
+    """provider/model names from `pi --list-models` (cached: the command takes seconds)."""
+    return list(pi_catalog())
+
+def pi_catalog():
+    """{provider/model: supports thinking} from the cache ('provider/model yes|no' lines)."""
+    try:
+        with open(PI_CACHE) as f:
+            return {ln.split()[0]: ln.split()[1:2] != ["no"] for ln in f if ln.strip()}
+    except OSError:
+        return {}
+
+PI_MAX_AGE = 24 * 3600  # Pi's catalog changes rarely; re-list it at most once a day
+
+def refresh_pi_models():
+    """Re-read Pi's model list into the cache, in the background while the picker is open."""
+    try:
+        with open(PI_CACHE) as f:
+            old_format = len(f.readline().split()) < 2  # written before the thinking column was kept
+        if not old_format and time.time() - os.path.getmtime(PI_CACHE) < PI_MAX_AGE: return
+    except OSError:
+        pass  # no cache yet
+    if not shutil.which("pi"): return
+    try:
+        out = subprocess.run(["pi", "--list-models"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    rows = [ln.split() for ln in out.splitlines()[1:] if len(ln.split()) >= 5]  # provider model context max-out thinking
+    if not rows: return
+    os.makedirs(os.path.dirname(PI_CACHE), exist_ok=True)
+    with open(PI_CACHE + ".tmp", "w") as f:
+        f.write("\n".join(f"{r[0]}/{r[1]} {r[4]}" for r in rows) + "\n")
+    os.replace(PI_CACHE + ".tmp", PI_CACHE)
+
+def provider_models(harness, seen):
+    """The models of the providers this agent's threads have used (all of them if none yet)."""
+    if harness == "claude-code": return ANTHROPIC_MODELS
+    if harness == "codex": return codex_models()
+    if harness == "pi":
+        listed = pi_models()
+        used = {x.split("/")[0] for x in listed if x.split("/", 1)[1] in seen or x in seen}
+        return [x for x in listed if not used or x.split("/")[0] in used]
+    return []
+
+# Shown under the options menu for the highlighted row.
+DESCRIPTIONS = {
+    "group:resume": "What happens when you resume a thread: which agent opens it, the model and effort "
+                    "each agent starts with, and whether Atuin catches the thread up from sync first.",
+    "group:list": "How the thread list looks: which times each thread shows and how they read, the "
+                  "clock, the last-reply line, the details pane, and whether sort and filters are kept.",
+    "start": "What ar shows when it opens: Home (the menu of ar's sections), or straight into AI "
+             "sessions or Configs & skills. The back key returns to Home from either. `ar <search>` "
+             "always opens AI sessions with that search.",
+    "agent": "Which agent opens the thread you pick. The thread's own agent resumes it where it "
+             "was made, as plain `atuin resume` does. Ask each time: after Enter, choose the agent "
+             "and the model. Claude, Pi or Codex: always open there; a thread from another agent "
+             "is converted into a new session for it (atuin resume --in) and the original is left as it is.",
+    "model": "The model {agent} starts with when you resume one of its threads. Atuin setting: the "
+             "--model in [threads.resume] of ~/.atuin/config.toml (now {atuin}). Agent's own default: "
+             "no --model, so {agent} picks. Or choose one of the provider's models. Enter opens the list; "
+             "there, Enter or →/← moves between the models and their effort levels.",
+    "sync": "On: before resuming, Atuin pulls the newest copy of the thread from sync, so a session "
+            "continued on another device picks up where it left off. Off: resume this machine's copy "
+            "as it is, which is faster and works offline. Ignored when switching agents.",
+    "remember": "On: the sort and filters you set are kept for the next time you open ar. Off: ar "
+                "always opens sorted by last active with no filters. Ctrl+X resets them either way.",
+    "reply": "Show each thread's last reply as its third line. Off makes rows shorter so more threads "
+             "fit on screen; search still looks inside replies.",
+    "preview": "Open ar with the details pane (Ctrl+O) already showing on the right. Applies the next "
+               "time ar opens.",
+    "times": "Which times each thread shows: when it was created and when it was last used (by any "
+             "device), or just one of them. Sorting by Started or Last active works either way.",
+    "datestyle": "How those times read. Short: today's time, \"yest\", the weekday this week, else the date. "
+                 "Relative: how long ago (2m ago, 18d ago). Full: date, year and time. Custom: exactly the "
+                 "format set below.",
+    "fmt": "The format the Custom date style uses, for every time it shows. Enter opens an editor with a live "
+           "preview and a list of codes (%b month, %-d day, %H:%M 24-hour, %-I:%M %p 12-hour, ...). "
+           "Picking Custom here doesn't change Date style; set that to Custom to use it.",
+    "clock": "24-hour (17:26), 12-hour (5:26 PM) or 12-hour lowercase (5:26 pm), for every time ar shows, "
+             "including the sync times on Home. A Custom date style sets its own hour format.",
+    "showhidden": "Whether hidden threads appear when the list opens (tagged \"hidden\"). Off by default. "
+                  "In the list, Ctrl+D hides or unhides the highlighted thread and Ctrl+H shows or hides the "
+                  "hidden ones (both changeable in Shortcuts). Hiding syncs to your other devices; the "
+                  "session itself is never touched.",
+    "keys": "Change any shortcut, on Home, in AI sessions and in Configs & skills. Picking a key another "
+            "action on the same screen already uses swaps the two, so no key does two things.",
+    "defaults": "Put every option and shortcut back to its default. Device names and Atuin's own settings "
+                "are not touched.",
+}
+
+SORT_HELP = {
+    "Last active": "Most recently active first, by each thread's last message from any device. "
+                   "While you type a search, the most relevant matches come first instead.",
+    "Started": "Newest first, by when each thread began.",
+    "Most messages": "Longest conversations first, counting every message in the thread.",
+    "Most tokens": "Heaviest sessions first, by tokens used (input and output, without reasoning).",
+    "Title A-Z": "Alphabetical by title.",
+    "Device": "Grouped by the device each thread started on, most recent first within each.",
+    "Agent": "Grouped by agent (Claude, Codex, Pi), most recent first within each.",
+}
+
+def filter_help(key, picker):
+    name, _, value = key.partition(":")
+    return {
+        "dev": f"Only threads that started on {value}. Tick several devices to see any of them.",
+        "agent": f"Only {value} threads. Tick several agents to see any of them.",
+        "age": f"Only threads whose last message is from {value.lower()}.",
+        "live": "Only threads with a message in the last 3 minutes: sessions running right now, "
+                "here or on another device.",
+        "tiny": "Also show threads with a single message, usually sessions opened and closed "
+                "straight away. They're hidden by default.",
+        "place": (f"Only threads started anywhere in this git repo ({picker.repo}), like Atuin's "
+                  "workspace filter." if value == "repo" else
+                  f"Only threads started in this exact folder ({picker.cwd}), like Atuin's directory filter."),
+        "clear": "Turn every filter off. The sort is kept; Ctrl+X in the list resets both.",
+    }.get(name, "")
+
+MENU_FOOTERS = {"options": "enter change or open › · esc done", "opt:resume": "enter change or open › · esc back to options",
+                "opt:list": "enter change · esc back to options", "sort": "enter select · esc done",
+                "filter": "enter toggle · esc done"}
+
+def describe(key, width, kind="options", picker=None):
+    """The highlighted option's description, wrapped to the menu's width, above the key hints.
+    Padded to the longest description so the footer, and so the list, never changes size."""
+    import textwrap
+    def wrapped(k):
+        if kind == "sort": return textwrap.wrap(SORT_HELP.get(k, ""), width)
+        if kind == "filter": return textwrap.wrap(filter_help(k, picker), width)
+        if k.startswith("model:"):
+            h = k[6:]
+            return textwrap.wrap(DESCRIPTIONS["model"].format(agent=AGENTS.get(h, h), atuin=atuin_model(h) or "none"), width)
+        return textwrap.wrap(DESCRIPTIONS.get(k, ""), width)
+    try:
+        width = max(30, int(width) - 4)
+    except ValueError:
+        width = 76
+    keys = ([ln.split("\t", 1)[0] for ln in picker.items(kind)] if picker
+            else list(DESCRIPTIONS) + ["model:" + h for h in installed_agents()])
+    tallest = max(len(wrapped(k)) for k in keys)
+    lines = wrapped(key.strip())
+    return "\n".join(lines + [""] * (tallest - len(lines))) + "\n\n" + MENU_FOOTERS[kind] + "\n" + menu_hint(picker.opts if picker else load_options())
+
+# --- effort ------------------------------------------------------------------------------
+GENERIC_EFFORT = ["low", "medium", "high", "xhigh", "max"]  # Claude's --effort, and a fallback
+PI_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+def codex_model_info(slug):
+    try:
+        with open(os.path.expanduser("~/.codex/models_cache.json")) as f:
+            for m in json.load(f).get("models", []):
+                if m.get("slug") == slug: return m
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+def effort_levels(harness, model):
+    """["default", ...levels this model takes]; model is a menu value (atuin/default/name)."""
+    real = atuin_model(harness) if model == "atuin" else None if model == "default" else model
+    if harness == "claude-code": return ["default"] + GENERIC_EFFORT
+    if harness == "codex":
+        levels = [x.get("effort") if isinstance(x, dict) else x
+                  for x in codex_model_info(real).get("supported_reasoning_levels", [])] if real else []
+        return ["default"] + ([x for x in levels if x] or GENERIC_EFFORT)
+    if harness == "pi":
+        thinks = pi_catalog().get(real if real and "/" in real else "", True)
+        return ["default"] + (PI_THINKING if thinks else [])
+    return ["default"]
+
+def effort_label(harness, model, level):
+    if level != "default": return level
+    if harness == "codex" and model not in ("atuin", "default"):
+        d = codex_model_info(model).get("default_reasoning_level")
+        if d: return f"default ({d})"
+    return "default"
+
+def effort_args(harness, level):
+    """Command-line words that set the effort for this agent."""
+    flag = {"claude-code": " --effort ", "codex": " -c model_reasoning_effort=", "pi": " --thinking "}.get(harness)
+    return flag + shlex.quote(level) if flag and level != "default" else ""
+
+def model_label(harness, value):
+    if value == "atuin":
+        return "Atuin setting (" + (atuin_model(harness) or "agent default") + ")"
+    return "agent's own default" if value == "default" else value
+
+def c(text, code): return f"\033[{code}m{text}\033[0m"
+def dim(text): return c(text, "2")
+
+# --- formatting -------------------------------------------------------------------------
+
+def here_id():
+    db = os.path.expanduser("~/.atuin/data/meta.db")
+    try:
+        row = sqlite3.connect(f"file:{db}?mode=ro", uri=True).execute(
+            "select value from meta where key='host_id'").fetchone()
+        return row[0].replace("-", "") if row else ""
+    except sqlite3.Error:
+        return ""
+
+def when(ts):
+    # Python 3.9's fromisoformat needs 0, 3 or 6 fraction digits.
+    ts = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), ts)
+    return datetime.fromisoformat(ts).astimezone()
+
+CLOCK = {"24": True, "lower": False}  # set from the "clock" option when the picker loads it or it changes
+CLOCKS = {"24": "24-hour (17:26)", "12": "12-hour (5:26 PM)", "12l": "12-hour, lowercase (5:26 pm)"}
+
+def set_clock(value):
+    CLOCK["24"], CLOCK["lower"] = value not in ("12", "12l"), value == "12l"
+
+def fmt_time(t, f):
+    """strftime, plus %P for lowercase am/pm (macOS's strftime has no %P)."""
+    return t.strftime(f.replace("%%", "\0").replace("%P", t.strftime("%p").lower()).replace("\0", "%%"))
+
+def hm(t):
+    return t.strftime("%H:%M") if CLOCK["24"] else fmt_time(t, "%-I:%M %P" if CLOCK["lower"] else "%-I:%M %p")
+
+def rel_time(t, now):
+    s = (now - t).total_seconds()
+    if now - t < LIVE: return "now"
+    for unit, n in (("y", 365 * 86400), ("mo", 30 * 86400), ("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n: return f"{int(s // n)}{unit} ago"
+    return "now"
+
+def full_time(t, now):
+    return t.strftime("%b %-d %Y, ") + hm(t)
+
+TIMES = {"both": "created + last used", "used": "last used only", "created": "created only"}
+DATE_STYLES = {"short": ("short", "Nov 20 · yest 9:30 PM"), "relative": ("relative", "18d ago · 2m ago"),
+               "full": ("full", "Nov 20 2026, 3:43 PM"), "custom": ("custom", "your own format")}
+
+def session_times(started, updated, now, opts):
+    """A row's times, labelled, in the user's chosen style ("created Nov 20 · used now")."""
+    custom = opts.get("timefmt") or OPTION_DEFAULTS["timefmt"]
+    fmt = {"relative": rel_time, "full": full_time,
+           "custom": lambda t, now: fmt_time(t, custom)}.get(opts.get("datestyle"), short_time)
+    which = opts.get("times", "both")
+    out = ([f"created {fmt(started, now)}"] if which in ("both", "created") else []) \
+        + ([f"used {fmt(updated, now)}"] if which in ("both", "used") else [])
+    return dim(" · ").join(out)
+
+def short_time(t, now):
+    if now - t < LIVE: return "now"
+    if t.date() == now.date(): return hm(t)
+    if t.date() == (now - timedelta(days=1)).date(): return "yest " + hm(t)
+    if now - t < timedelta(days=6): return t.strftime("%a ") + hm(t)
+    return t.strftime("%b %-d")
+
+def size(n):
+    for unit, div in (("M", 1e6), ("k", 1e3)):
+        if n >= div: return f"{n / div:.1f}{unit}"
+    return str(n)
+
+def tokens(t):
+    return sum(v for k, v in (t.get("tokens") or {}).items() if k != "reasoning")
+
+def model_name(m):
+    if not m: return "?"
+    return re.sub(r"-(\d+)-(\d+)$", r" \1.\2", m[7:] if m.startswith("claude-") else m)
+
+def device_name(host):
+    return DEVICES.get(host[-8:], ("@" + host[-8:], 33))[0]
+
+def device(host, here):
+    name, color = DEVICES.get(host[-8:], ("@" + host[-8:], 33))
+    return c(name, f"1;{color}") + (dim(" (here)") if host == here else "")
+
+def folder(t):
+    cwd = t.get("cwd") or ""
+    base = "~" if cwd.rstrip("/") == os.path.expanduser("~") else os.path.basename(cwd.rstrip("/")) or cwd
+    branch = t.get("git_branch")
+    return f"{base} · {branch}" if branch and branch != "HEAD" else base
+
+def first_line(text, width=110):
+    for line in (text or "").splitlines():
+        line = re.sub(r"[*`#>]+", "", line).strip()
+        if line:
+            return line if len(line) <= width else line[: width - 1] + "…"
+    return ""
+
+def title(t, by_id):
+    for raw in (t.get("title"), first_line(t.get("preview"), 90)):  # Pi has no title: use its first prompt
+        raw = (raw or "").strip()
+        if raw and not JUNK_TITLE.match(raw): return raw
+    parent = by_id.get(t.get("parent_atuin_id") or "")
+    if parent: return title(parent, by_id) + " (continued)"
+    return folder(t) + " (untitled)"
+
+# --- search -----------------------------------------------------------------------------
+# Mirrors native `atuin resume`: words match whole conversations through Atuin's own
+# full-text index (read-only), the last word also matches as a prefix, "quoted phrases"
+# match in order, and agent:/a:, m:, b: narrow results (plus dev: for the device).
+# Each word may also match the row's own details (device, model, folder, title).
+
+FILTER_KEYS = {"agent": "agent", "a": "agent", "m": "model", "model": "model",
+               "b": "branch", "branch": "branch", "dev": "device", "d": "device", "device": "device"}
+AGENT_ALIASES = {"claude": "claude-code", "cc": "claude-code", "cx": "codex", "oc": "opencode"}
+
+def parse(query):
+    """-> (terms, filters). Terms are [text, is_phrase, is_prefix]."""
+    terms, filters = [], []
+    for m in re.finditer(r'"([^"]*)"?|(\S+)', query):
+        if m.group(1) is not None:
+            if m.group(1).strip(): terms.append([m.group(1).strip(), True, False])
+            continue
+        tok = m.group(2)
+        if tok.startswith("\\"):
+            if tok[1:]: terms.append([tok[1:], False, False])
+            continue
+        key, sep, value = tok.partition(":")
+        if sep and key.lower() in FILTER_KEYS:
+            if value: filters.append((FILTER_KEYS[key.lower()], value.lower()))
+            continue  # a bare "agent:" while typing
+        terms.append([tok, False, False])
+    # Like native: the last word also matches as a prefix once it has 2+ characters.
+    if terms and not terms[-1][1] and query.rstrip() == query and len(terms[-1][0]) >= 2:
+        terms[-1][2] = True
+    return terms, filters
+
+def passes(t, filters):
+    for kind, v in filters:
+        if kind == "agent":
+            want = AGENT_ALIASES.get(v, v)
+            if not (t["harness"].startswith(want) or t["_agent"].lower().startswith(v)): return False
+        elif kind == "model" and v not in (t.get("model") or "").lower(): return False
+        elif kind == "branch" and v not in (t.get("git_branch") or "").lower(): return False
+        elif kind == "device" and not t["_device"].lower().startswith(v): return False
+    return True
+
+_db = threading.local()
+def fts(text, prefix):
+    """{atuin_id: best rank} from Atuin's index; lower rank is more relevant."""
+    words = re.findall(r"\w+", text)
+    if not words: return {}
+    expr = '"' + " ".join(words) + '"' + ("*" if prefix else "")
+    if not hasattr(_db, "conn"):  # one read-only connection per serving thread
+        _db.conn = sqlite3.connect("file:" + os.path.expanduser("~/.atuin/data/threads.db") + "?mode=ro", uri=True)
+    db = _db.conn
+    hits = dict(db.execute("select rowid, rank from messages_fts where messages_fts match ?", (expr,)).fetchall())
+    best, seqs = {}, list(hits)
+    for i in range(0, len(seqs), 900):
+        part = seqs[i:i + 900]
+        for seq, aid in db.execute(
+                "select m.seq, lower(hex(s.atuin_id)) from messages m join sessions s on s.id = m.session"
+                f" where m.seq in ({','.join('?' * len(part))})", part):
+            best[aid] = min(best.get(aid, 0.0), hits[seq])
+    return best
+
+def cli_search(text):
+    """Atuin's own search command: whole words only, but gives the matching passage."""
+    out = subprocess.run([ATUIN, "threads", "search", "--style", "json", "--limit", "0", "--", text],
+                         capture_output=True, text=True).stdout
+    try:
+        return {r["session"]["atuin_id"]: (-r.get("score", 0), (r.get("preview") or {}).get("text", ""))
+                for r in json.loads(out or "[]")}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+def passage_query(terms):
+    """The whole-word query used to find passages (None when there is nothing to look up)."""
+    whole = " ".join(f'"{x}"' if ph else x for x, ph, pre in terms if not pre and (ph or len(x) >= 2))
+    return whole or (terms[-1][0] if terms and len(terms[-1][0]) >= 2 else None)
+
+def lookup_passages(terms):
+    whole = " ".join(f'"{x}"' if ph else x for x, ph, pre in terms if not pre and (ph or len(x) >= 2))
+    found = {k: p for k, (_, p) in cli_search(whole).items()} if whole else {}
+    if not found and terms[-1][2]:  # the partial last word may already be whole
+        found = {k: p for k, (_, p) in cli_search(" ".join(x for x, _, _ in terms)).items()}
+    return found
+
+def match(threads_, terms):
+    """-> (matching ids or None for no text, relevance by id)."""
+    if not terms: return None, {}
+    rank, ids = {}, None
+    for text, phrase, prefix in terms:
+        hits = {}
+        if phrase or len(text) >= 2:  # one letter matches row details only, as native
+            try:
+                hits = fts(text, prefix)
+            except sqlite3.Error:  # index layout changed in a new Atuin: fall back to its CLI
+                hits = {k: v for k, (v, _) in cli_search(f'"{text}"' if phrase else text).items()}
+        low = text.lower()
+        for t in threads_:
+            if low in t["_visible"]:
+                hits[t["atuin_id"]] = hits.get(t["atuin_id"], 0.0) - (50 if low in t["_title"].lower() else 10)
+        ids = set(hits) if ids is None else ids & set(hits)
+        for k, v in hits.items(): rank[k] = rank.get(k, 0.0) + v
+    return ids, rank
+
+def highlight(text, terms):
+    for word in sorted({x for x, _, _ in terms}, key=len, reverse=True):
+        text = re.sub("(" + re.escape(word) + ")", "\0\\1\1", text, flags=re.I)
+    return text.replace("\0", "\033[1;33m").replace("\1", "\033[22;39m")
+
+# --- the picker's data, held in memory while fzf runs ------------------------------------
+
+class Picker:
+    def __init__(self, push=None):
+        self.lock = threading.Lock()
+        self.opts = load_options()
+        set_clock(self.opts["clock"])
+        self.side = {}  # model menu -> which side has the keys: "left" (models) or "right" (effort)
+        self.state = json.loads(json.dumps(DEFAULT))
+        if self.opts["remember"] and isinstance(self.opts.get("state"), dict):
+            self.state.update(self.opts["state"])
+        self.here = here_id()
+        self.cwd = os.getcwd()
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        self.repo = r.stdout.strip() if r.returncode == 0 else None
+        self.pi_refresh = threading.Thread(target=refresh_pi_models, daemon=True)
+        if push: self.pi_refresh.start()
+        self.push = push            # sends an action to fzf; None when printing
+        self.passages = {}          # passage query -> {atuin_id: passage}
+        self.pending = set()
+        self.show_hidden = self.opts["showhidden"]
+        self.refresh()
+
+    def refresh(self):
+        listed = json.loads(subprocess.run([ATUIN, "threads", "list", "--style", "json"],
+                                           check=True, capture_output=True, text=True).stdout)
+        by_id = {t["atuin_id"]: t for t in listed}
+        for t in listed:
+            t["_title"] = title(t, by_id)
+            t["_device"] = device_name(t["host"])
+            t["_agent"] = AGENTS.get(t["harness"], t["harness"])
+            t["_updated"] = when(t["updated_at"])
+            t["_visible"] = " ".join([t["_title"], t["_agent"], t["_device"], t.get("model") or "",
+                                      model_name(t.get("model")), folder(t),
+                                      first_line(t.get("last_reply"))]).lower()
+        hidden = load_hidden()
+        with self.lock:
+            self.by_id, self.threads = by_id, [t for t in listed if t.get("parent_kind") != "subagent"]
+            self.hidden = hidden
+            self.passages.clear()
+
+    def header(self, query=""):
+        s = self.state
+        typing = bool(parse(query)[0]) and s["sort"] == "Last active"
+        parts = ["sort: " + ("relevance" if typing else s["sort"])]
+        filt = s["devices"] + s["agents"] + ([s["age"]] if s["age"] else []) \
+            + (["live only"] if s["live"] else []) + (["incl. 1-msg"] if s["tiny"] else []) \
+            + ([f"this {s['place']}"] if s.get("place") else [])
+        parts.append("filter: " + (", ".join(filt) if filt else "none"))
+        n = sum(1 for t in self.threads if t["atuin_id"] in self.hidden)
+        if n:
+            parts.append(f"showing {n} hidden" if self.show_hidden
+                         else f"{n} hidden ({keys(self.opts)['sessions.showhidden']} shows)")
+        return "  ·  ".join(parts)
+
+    def rows(self, query=""):
+        s, now = self.state, datetime.now().astimezone()
+        terms, filters = parse(query)
+        picked = [t for t in self.threads
+                  if (s["tiny"] or t.get("message_count", 0) > 1)
+                  and (not s["devices"] or t["_device"] in s["devices"])
+                  and (not s["agents"] or t["_agent"] in s["agents"])
+                  and (not s["age"] or now - t["_updated"] <= timedelta(days=AGES[s["age"]]))
+                  and (not s["live"] or now - t["_updated"] < LIVE)
+                  and self.in_place(t)
+                  and (self.show_hidden or t["atuin_id"] not in self.hidden)
+                  and passes(t, filters)]
+        ids, rank = match(picked, terms)
+        if ids is not None:
+            picked = [t for t in picked if t["atuin_id"] in ids]
+        if ids is not None and s["sort"] == "Last active":  # typing: most relevant first, as native
+            ordered = sorted(picked, key=lambda t: (rank.get(t["atuin_id"], 0.0), -t["_updated"].timestamp()))
+        else:
+            key, reverse = SORTS.get(s["sort"], SORTS["Last active"])
+            ordered = sorted(picked, key=key, reverse=reverse)
+        passages = self.passages_for(terms)
+        return [self.render(t, terms, passages, now) for t in ordered]
+
+    def in_place(self, t):
+        """The "This folder" / "This repo" filters, from where ar was started."""
+        place, cwd = self.state.get("place"), (t.get("cwd") or "").rstrip("/")
+        if place == "folder": return cwd == self.cwd.rstrip("/")
+        if place == "repo": return bool(self.repo) and (cwd == self.repo or cwd.startswith(self.repo + "/"))
+        return True
+
+    def passages_for(self, terms):
+        """Cached passages; otherwise look them up in the background and push a redraw."""
+        key = passage_query(terms) if terms else None
+        if key is None: return {}
+        if key in self.passages: return self.passages[key]
+        if self.push is None:  # printing: just wait for them
+            self.passages[key] = lookup_passages(terms); return self.passages[key]
+        if key not in self.pending:
+            self.pending.add(key)
+            def work():
+                self.passages[key] = lookup_passages(terms)
+                self.pending.discard(key)
+                self.push("reload")
+            threading.Thread(target=work, daemon=True).start()
+        return {}
+
+    def render(self, t, terms, passages, now):
+        started, updated = when(t["started_at"]), t["_updated"]
+        tok = tokens(t)
+        head = (c("● ", "32") if now - updated < LIVE else "  ") + c(highlight(t["_title"], terms), "1") \
+            + (dim("  · hidden") if t["atuin_id"] in self.hidden else "")
+        agent = t["_agent"] + dim(" · ") + model_name(t.get("model"))
+        meta = [agent + dim("  │ ") + device(t["host"], self.here), folder(t),
+                session_times(started, updated, now, self.opts),
+                f"{t.get('message_count', 0)} msgs" + (f" · {size(tok)} tok" if tok else "")]
+        parent = self.by_id.get(t.get("parent_atuin_id") or "")
+        if parent:
+            verb = "fork of" if t.get("parent_kind") == "fork" else "from"
+            meta.append(f"↳ {verb} {AGENTS.get(parent['harness'], parent['harness'])} {parent['atuin_id'][-8:]}")
+        lines = [head, "  " + dim(" · ").join(meta)]
+        passage = first_line(passages.get(t["atuin_id"]), 100)
+        reply = first_line(t.get("last_reply"))
+        if passage and not any(x.lower() in t["_visible"] for x, _, _ in terms):
+            lines.append("  " + c("match: ", "2;33") + dim(highlight(passage, terms)))  # found only inside
+        elif reply and self.opts["reply"]:
+            lines.append("  " + dim("“" + highlight(reply, terms) + "”"))
+        return t["atuin_id"] + "\t" + "\n".join(lines)
+
+    # menus: rows are 'key<TAB>label'
+    def items(self, kind):
+        s = self.state
+        if kind == "options" or kind.startswith("opt:"): return self.option_rows(kind)
+        if kind == "keys":
+            k = keys(self.opts)
+            return [f"{a}\t  {where:<18} {what:<30} {k[a]}" for a, where, what, _ in KEY_ACTIONS] \
+                + ["keys-defaults\t  Restore default shortcuts"]
+        if kind.startswith("key:"):
+            a, k = kind[4:], keys(self.opts)
+            owner = {v: b for b, v in k.items() if b != a and screens_of(b) & screens_of(a)}
+            return [f"{x}\t" + ("● " if x == k[a] else "  ") + x
+                    + (f"   (swaps with {KEY_WHAT[owner[x]]})" if x in owner else "") for x in key_choices(a)]
+        if kind.startswith("model:"):  # one agent's model list
+            cur, h = self.opts.get(kind, "atuin"), kind[6:]
+            efforts = self.opts.get("effort:" + h, {})
+            return [f"{m}\t" + ("● " if m == cur else "  ") + model_label(h, m)
+                    + (f"  · {efforts[m]}" if efforts.get(m, "default") != "default" else "")
+                    for m in self.model_choices(h)]
+        if kind == "sort":
+            return [f"{n}\t" + ("● " if n == s["sort"] else "  ") + n for n in SORTS]
+        def row(key, on, text): return f"{key}\t" + ("✓ " if on else "  ") + text
+        devices = sorted({d for d, _ in DEVICES.values()} | {t["_device"] for t in self.threads})
+        agents = sorted({t["_agent"] for t in self.threads})
+        return ([row("dev:" + d, d in s["devices"], "Device: " + d) for d in devices]
+                + [row("agent:" + a, a in s["agents"], "Agent: " + a) for a in agents]
+                + [row("age:" + a, s["age"] == a, "Active: " + a) for a in AGES]
+                + ([row("place:repo", s.get("place") == "repo", "This repo: " + os.path.basename(self.repo))]
+                   if self.repo else [])
+                + [row("place:folder", s.get("place") == "folder", "This folder: " + (os.path.basename(self.cwd) or "/"))]
+                + [row("live", s["live"], "Live only (active in the last 3 min)"),
+                   row("tiny", s["tiny"], "Include one-message threads"),
+                   row("clear", False, "Clear all filters")])
+
+    def option_rows(self, kind="options"):
+        """Options, grouped: the top menu, and one submenu per group (kind "opt:<group>")."""
+        o = self.opts
+        def row(key, text): return f"{key}\t  {text}"
+        def onoff(v): return "on" if v else "off"
+        if kind == "opt:resume":
+            agent = {"same": "the thread's own agent", "ask": "ask each time"}.get(o["agent"]) \
+                or AGENTS.get(o["agent"], o["agent"])
+            rows = [row("agent", "Resume in: " + agent)]
+            for h in installed_agents():
+                m = o.get("model:" + h, "atuin")
+                e = o.get("effort:" + h, {}).get(m, "default")
+                rows.append(row("model:" + h, f"Model for {AGENTS[h]}: " + model_label(h, m)
+                                + (f" · {e}" if e != "default" and e in effort_levels(h, m) else "") + "  ›"))
+            return rows + [row("sync", "Catch up from sync before resuming: " + onoff(o["sync"]))]
+        if kind == "opt:list":
+            return [row("times", "Session times: " + TIMES.get(o["times"], TIMES["both"])),
+                    row("datestyle", "Date style: %s (%s)" % DATE_STYLES.get(o["datestyle"], DATE_STYLES["short"])),
+                    row("fmt", "Custom format: %s  →  %s  ›" % (o["timefmt"], fmt_time(datetime.now().astimezone(), o["timefmt"]))),
+                    row("clock", "Clock: " + CLOCKS.get(o["clock"], CLOCKS["24"])),
+                    row("reply", "Show last reply: " + onoff(o["reply"])),
+                    row("preview", "Open with the details pane (next start): " + onoff(o["preview"])),
+                    row("remember", "Remember sort and filters: " + onoff(o["remember"])),
+                    row("showhidden", "Show hidden sessions: " + onoff(o["showhidden"]))]
+        return [row("start", "Start in: " + START_CHOICES.get(o["start"], "Home")),
+                row("group:resume", "Resuming  ›"),
+                row("group:list", "Thread list  ›"),
+                row("keys", "Shortcuts  ›"),
+                row("defaults", "Restore defaults")]
+
+    def model_choices(self, harness):
+        if harness == "pi" and not os.path.exists(PI_CACHE) and self.pi_refresh.is_alive():
+            self.pi_refresh.join(30)  # first run ever: wait for Pi's list once, then it's cached
+        seen = {t["model"] for t in self.by_id.values() if t["harness"] == harness and t.get("model")}
+        listed = provider_models(harness, seen)
+        bare = {x.split("/", 1)[-1] for x in listed}  # Pi lists provider/model; threads store the model
+        out = ["atuin", "default"]
+        for m in listed + sorted(m for m in seen if m not in bare) + [atuin_model(harness)]:
+            if m and m not in out: out.append(m)
+        return out
+
+    def effort_of(self, h, m):
+        e = self.opts.get("effort:" + h, {}).get(m, "default")
+        return e if e in effort_levels(h, m) else "default"
+
+    def nav(self, kind, keyname, m):
+        """Keys in a model menu. Left side: up/down move between models, enter picks the model
+        and moves to its effort levels, right moves there without picking. Right side:
+        up/down choose the effort, enter or left go back to the models."""
+        h, side = kind[6:], self.side.get(kind, "left")
+        redraw = "refresh-preview+reload-sync(" + shell_ask(f"items\\t{kind}") + ")"
+        if side == "left":
+            if keyname in ("up", "down"): return keyname
+            if keyname == "left": return ""
+            if keyname == "enter":
+                self.opts[kind] = m; save_options(self.opts)
+            self.side[kind] = "right"
+            return redraw
+        if keyname in ("up", "down"):
+            levels = effort_levels(h, m)
+            i = levels.index(self.effort_of(h, m)) + (1 if keyname == "down" else -1)
+            self.opts.setdefault("effort:" + h, {})[m] = levels[max(0, min(i, len(levels) - 1))]
+            save_options(self.opts)
+            return redraw
+        if keyname == "right": return ""
+        self.side[kind] = "left"
+        return redraw
+
+    def pick_option(self, key):
+        o = self.opts
+        def cycle(choices, cur): return choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else choices[0]
+        if key == "agent":
+            o["agent"] = cycle(["same", "ask"] + installed_agents(), o["agent"])
+        elif key == "start":
+            o["start"] = cycle(list(START_CHOICES), o["start"])
+        elif key == "times":
+            o["times"] = cycle(list(TIMES), o["times"])
+        elif key == "datestyle":
+            o["datestyle"] = cycle(list(DATE_STYLES), o["datestyle"])
+        elif key == "clock":
+            o["clock"] = cycle(list(CLOCKS), o["clock"])
+        elif key in ("sync", "remember", "reply", "preview", "showhidden"):
+            o[key] = not o[key]
+            if key == "showhidden": self.show_hidden = o[key]
+        elif key == "defaults":
+            self.opts = o = dict(OPTION_DEFAULTS)
+        set_clock(o["clock"])
+        o.pop("state", None) if not o["remember"] else o.update(state=self.state)
+        save_options(o)
+
+    def pick(self, kind, key):
+        if kind == "options" or kind.startswith("opt:"): return self.pick_option(key.strip())
+        if kind == "keys":
+            if key.strip() == "keys-defaults": self.opts.pop("keys", None)
+            return save_options(self.opts)
+        if kind.startswith("key:"):
+            assign_key(self.opts, kind[4:], key.strip()); return save_options(self.opts)
+        if kind.startswith("model:"):
+            self.opts[kind] = key.strip(); return save_options(self.opts)
+        s = self.state
+        key = key.strip()
+        name, _, value = key.partition(":")
+        if kind == "sort":
+            s["sort"] = key
+        elif name in ("dev", "agent"):
+            lst = s["devices" if name == "dev" else "agents"]
+            lst.remove(value) if value in lst else lst.append(value)
+        elif name == "age":
+            s["age"] = None if s["age"] == value else value
+        elif name == "place":
+            s["place"] = None if s.get("place") == value else value
+        elif name in ("live", "tiny"):
+            s[name] = not s[name]
+        elif name == "clear":
+            s.update(devices=[], agents=[], age=None, live=False, tiny=False, place=None)
+
+    def handle(self, line):
+        """One request from a key binding: 'command<TAB>args...'."""
+        cmd, *args = line.rstrip("\n").split("\t")
+        if cmd == "hub": return hub_rows(self)
+        if cmd == "rows": return "\0".join(self.rows(args[0] if args else "")) + "\0"
+        if cmd == "header": return self.header(args[0] if args else "")
+        if cmd == "items": return "\n".join(self.items(args[0]))
+        if cmd == "pick": self.pick(args[0], args[1]); return "\n".join(self.items(args[0]))
+        if cmd == "enter":  # a model row or Shortcuts opens its own list, others change in place
+            kind, row = args[0], args[1].strip()
+            if row.startswith(("model:", "group:")) or row in ("keys", "fmt") or (kind == "keys" and row != "keys-defaults"):
+                return "accept"
+            if kind.startswith("key:"):
+                self.pick(kind, row); return "accept"
+            self.pick(args[0], args[1])
+            return "reload-sync(" + shell_ask("items\\t" + args[0]) + ")"
+        if cmd == "describe": return describe(args[1], args[-1], args[0], self)
+        if cmd == "effort":  # the model menu's right-hand panel
+            h, m = args[0][6:], args[1].strip()
+            cur, on = self.effort_of(h, m), self.side.get(args[0]) == "right"
+            return "\n".join((("\033[7m▌● " if on else "● ") if lv == cur else "  ") + effort_label(h, m, lv)
+                             + ("\033[0m" if lv == cur and on else "") for lv in effort_levels(h, m))
+        if cmd == "side": self.side[args[0]] = "left"; return ""
+        if cmd == "copy":  # Ctrl+Y: the command Enter would run, without running it
+            p = plan(self, args[0].strip(), interactive=False)
+            agent, model, effort, a, name = p
+            if "--in" in a:  # printing would already convert the thread, so copy Atuin's command
+                text = shlex.join(a)
+            else:
+                text = shlex.join(a) if model == "atuin" and effort == "default" and not name else command(*p)
+            if not text: return "change-header:Couldn't build the command"
+            copy_text(text)
+            return "change-header:Copied: " + text.replace("\n", " ")
+        if cmd == "nav": return self.nav(args[0], args[1], args[2].strip())
+        if cmd == "hide":  # toggle the highlighted thread
+            tid = args[0].strip() if args else ""
+            if tid in self.by_id:
+                hide = tid not in self.hidden
+                set_hidden(tid, hide)
+                (self.hidden.add if hide else self.hidden.discard)(tid)
+            return ""
+        if cmd == "showhidden": self.show_hidden = not self.show_hidden; return ""
+        if cmd == "footer": return sessions_footer(self)
+        if cmd == "fmtpreview": return fmt_header(args[0] if args else "")
+        if cmd == "fmtadd":  # tab in the format editor: a preset replaces the format, a code is appended
+            q, code = (args + ["", ""])[:2]
+            return code[1:] if code.startswith("=") else q + code[1:]
+        if cmd == "fmtset":
+            self.opts["timefmt"] = args[0].strip() if args and args[0].strip() else OPTION_DEFAULTS["timefmt"]
+            save_options(self.opts); return ""
+        if cmd == "reset": self.state = json.loads(json.dumps(DEFAULT)); return ""
+        if cmd == "refresh": self.refresh(); return ""
+        return ""
+
+# --- talking to the resident picker ------------------------------------------------------
+
+def ask(line):
+    """Send one request to the resident picker (used by the pop-up menus)."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(os.environ["AR_SOCK"])
+        s.sendall((line + "\n").encode())
+        return b"".join(iter(lambda: s.recv(65536), b"")).decode()
+
+def shell_ask(fmt, *args):
+    """A shell snippet for fzf bindings: printf the request into the socket with nc."""
+    return f"printf '{fmt}\\n' {' '.join(args)} | nc -U \"$AR_SOCK\""
+
+def menu_keys(opts):
+    k = keys(opts)
+    return {k["sessions.sort"]: "sort", k["sessions.filter"]: "filter", k["sessions.options"]: "options"}
+
+def menu_hint(opts):
+    k = keys(opts)
+    return f'{k["sessions.sort"]} sort · {k["sessions.filter"]} filter · {k["sessions.options"]} options'
+
+def popup(kind):
+    """Pop-up menus run by fzf key bindings (a separate process talking to the picker).
+    Each menu's shortcut also works inside the others: it closes this menu and opens
+    that one; a menu's own shortcut closes it."""
+    while kind:
+        kind = one_menu(kind)
+
+MODEL_FOOTER = "↑/↓ choose · esc back to resuming\nenter pick + switch side · ←/→ switch\n"
+
+def term_size():
+    try:
+        with open("/dev/tty") as tty:
+            return os.get_terminal_size(tty.fileno())
+    except OSError:
+        return (80, 40)
+
+FMT_PRESETS = ["%b %-d, %H:%M", "%a %-d %b, %-I:%M %p", "%-m/%-d/%y %-I:%M %P", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M"]
+FMT_CODES = [("%a", "weekday, short"), ("%A", "weekday"), ("%-d", "day"), ("%d", "day, 2 digits"),
+             ("%b", "month, short"), ("%B", "month"), ("%-m", "month number"), ("%m", "month, 2 digits"),
+             ("%y", "year, 2 digits"), ("%Y", "year"), ("%H", "hour 00-23"), ("%-H", "hour 0-23"),
+             ("%I", "hour 01-12"), ("%-I", "hour 1-12"), ("%M", "minute"), ("%S", "second"),
+             ("%p", "AM/PM"), ("%P", "am/pm"), ("%Z", "time zone"), ("%%", "a % sign")]
+
+def fmt_header(f):
+    now = datetime.now().astimezone()
+    try:
+        return f"now      → {fmt_time(now, f)}\n18 days  → {fmt_time(now - timedelta(days=18, hours=3), f)}"
+    except ValueError:
+        return "not a valid format"
+
+def format_editor():
+    """Type the Custom date style's format, with a live preview; tab inserts the highlighted code."""
+    now = datetime.now().astimezone()
+    rows = [f"={f}\t{f:<24}{fmt_time(now, f):<28}preset" for f in FMT_PRESETS] \
+        + [f"+{c}\t{c:<24}{fmt_time(now, c):<28}{what}" for c, what in FMT_CODES]
+    cur = load_options()["timefmt"]
+    preview = "transform-header(" + shell_ask("fmtpreview\\t%s", "{q}") + ")"
+    p = subprocess.run(
+        ["fzf", "--height=~80%", "--layout=reverse", "--border=rounded", "--no-info", "--disabled",
+         "--border-label= Options › Thread list › Custom format ", "--prompt=format> ", "--query", cur,
+         "--print-query", "--delimiter=\t", "--with-nth=2..", "--header", fmt_header(cur),
+         "--bind", "change:" + preview, "--bind=ctrl-g:ignore",
+         "--bind", "tab:transform-query(" + shell_ask("fmtadd\\t%s\\t%s", "{q}", "{1}") + ")+" + preview,
+         "--footer=type the format · tab inserts the highlighted code (a preset replaces it)\n"
+         "enter save · esc cancel · use it by setting Date style to custom"],
+        input="\n".join(rows), stdout=subprocess.PIPE, text=True)
+    if p.returncode == 0:
+        ask("fmtset\t" + p.stdout.split("\n")[0])
+    return "opt:list"
+
+def one_menu(kind):
+    """Show one menu; return the menu to switch to, or None to go back to the list."""
+    if kind == "fmt":
+        return format_editor()
+    opts = load_options()
+    switch, hint = menu_keys(opts), menu_hint(opts)
+    common = ["fzf", "--height=~50%", "--layout=reverse", "--border=rounded", "--prompt=> ",
+              "--no-info", "--bind=ctrl-g:ignore", "--expect=" + ",".join(switch)]
+    model, keyed = kind.startswith("model:"), kind.startswith("key:")
+    label, verb = ("Model for " + AGENTS.get(kind[6:], kind[6:]), "select") if model else \
+        ("Key for " + KEY_WHAT.get(kind[4:], kind[4:]), "select") if keyed else \
+        {"sort": ("Sort by", "select"), "filter": ("Filter", "toggle"), "options": ("Options", "change"),
+         "keys": ("Options › Shortcuts", "change"), "opt:resume": ("Options › Resuming", "change"),
+         "opt:list": ("Options › Thread list", "change")}[kind]
+    enter = ("transform(" + shell_ask(f"enter\\t{kind}\\t%s", "{1}") + ")" if kind in ("options", "keys") or keyed
+             or kind.startswith("opt:")
+             else "reload-sync(" + shell_ask(f"pick\\t{kind}\\t%s", "{1}") + ")")
+    items = ask("items\t" + kind)
+    back = "back to shortcuts" if keyed else "back to resuming" if model else "back to options" if kind == "keys" else "done"
+    footer = f"enter {verb} · esc {back}" + ("   type to search keys" if keyed else "") + "\n" + hint
+    extra = []
+    if model:  # split: models on the left, the highlighted model's effort levels on the right
+        footer = MODEL_FOOTER + hint
+        ask("side\t" + kind)  # start on the models
+        def nav(k): return f"{k}:transform(" + shell_ask(f"nav\\t{kind}\\t{k}\\t%s", "{1}") + ")"
+        enter = None
+        extra = ["--preview", shell_ask(f"effort\\t{kind}\\t%s", "{1}"),
+                 "--preview-window=right,22,border-left", "--preview-label= Effort ", "--ansi"]
+        for k in ("up", "down", "left", "right", "enter"): extra += ["--bind", nav(k)]
+        extra += ["--bind", "tab:" + nav("right").split(":", 1)[1]]
+        # Only as wide as the models need, so the effort panel sits right beside them.
+        longest = max(len(ln.split("\t", 1)[-1]) for ln in items.splitlines()) + 9  # room for " · xhigh" once set
+        need = max([longest] + [len(x) for x in footer.split("\n")]) + 2 + 22 + 8  # cursor, panel, borders
+        extra += ["--margin", f"0,{max(0, term_size()[0] - need)},0,0"]
+    if kind in MENU_FOOTERS:
+        # Every row stays on screen: the menu is exactly as tall as its rows plus the
+        # (fixed-height) description footer, so nothing scrolls as the description changes.
+        cols, rows = term_size()
+        width = cols - 2  # inside the border, like $FZF_COLUMNS
+        footer = ask(f"describe\t{kind}\t{items.split(chr(9), 1)[0]}\t{width}")
+        height = items.count("\n") + 1 + footer.count("\n") + 1 + 5  # + prompt, 2 rules, border
+        extra = ["--height=" + str(min(height, rows)), "--no-scrollbar",
+                 "--bind", "focus:transform-footer(" + shell_ask(f"describe\\t{kind}\\t%s\\t{width}", "{1}") + ")"]
+    p = subprocess.run(common + [
+        f"--border-label= {label} ", "--delimiter=\t", "--with-nth=2..", "--id-nth=1", "--track",
+        "--accept-nth=1"] + (["--bind", "enter:" + enter] if enter else []) + extra + ["--footer=" + footer],
+        input=items, stdout=subprocess.PIPE, text=True)
+    if keyed: return "keys"  # a key was picked (enter) or not (esc): back to the list of shortcuts
+    if p.returncode != 0:  # esc: choices are already saved; go up one level
+        return "opt:resume" if model else "options" if kind == "keys" or kind.startswith("opt:") else None
+    key, _, picked = p.stdout.partition("\n")
+    picked = picked.strip()
+    if not key and (picked.startswith("model:") or picked in ("keys", "fmt")): return picked  # open that list
+    if not key and picked.startswith("group:"): return "opt:" + picked[6:]
+    if not key and kind == "keys": return "key:" + picked
+    nxt = switch.get(key)
+    return None if nxt == kind else nxt
+
+def choose(label, items, header=""):
+    """A one-off list (label<TAB>value rows shown by label); returns the value or None."""
+    p = subprocess.run(["fzf", "--height=~50%", "--layout=reverse", "--border=rounded", "--no-info",
+                        f"--border-label= {label} "] + (["--header", header] if header else []) + [ "--delimiter=\t", "--with-nth=1", "--accept-nth=2",
+                        "--bind=ctrl-g:ignore", "--footer=enter choose · esc cancel"],
+                       input="\n".join(f"{a}\t{b}" for a, b in items), stdout=subprocess.PIPE, text=True)
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+def plan(picker, chosen, ask=False, fork=False, interactive=True):
+    """-> (agent, model, effort, atuin args) for resuming or forking a thread, or None when
+    cancelled. ask: choose agent, model and effort now (Alt+Enter, or "ask each time")."""
+    t, o = picker.by_id[chosen], picker.opts
+    own = t["harness"]
+    agent = own if fork else o["agent"]
+    if agent == "ask" and not interactive: agent = "same"  # Ctrl+Y can't ask
+    if ask or agent == "ask":
+        agent = own if fork else choose("Resume in", [(f"{AGENTS.get(own, own)} (the thread's own)", own)]
+                                        + [(AGENTS[h], h) for h in installed_agents() if h != own])
+        if not agent: return None
+        model = choose(f"Model for {AGENTS.get(agent, agent)}",
+                       [(model_label(agent, m), m) for m in picker.model_choices(agent)])
+        if not model: return None
+        levels = effort_levels(agent, model)
+        effort = choose("Effort", [(effort_label(agent, model, lv), lv) for lv in levels]) if len(levels) > 1 else "default"
+        if not effort: return None
+    else:
+        agent = own if agent == "same" else agent
+        model = o.get("model:" + agent, "atuin")
+        effort = picker.effort_of(agent, model)
+    other = agent != own
+    args = [ATUIN, "resume"] + (["--fork"] if fork else ["--in", agent] if other else []) \
+        + ([] if o["sync"] or other or fork else ["--as-is"]) + [chosen]  # atuin refuses --as-is with --in
+    # Start the agent with the thread's name (where it takes one), so its terminal title, and Rex's
+    # tab, show the session's name from the first frame instead of "Claude Code ~/folder".
+    name = (t.get("title") or "").strip() if agent in NAME_FLAG else ""
+    if interactive:
+        args = settle_branch(args)
+        if not args: return None
+    return agent, model, effort, args, ("" if JUNK_TITLE.match(name) else name)
+
+DIVERGED = re.compile(r"went another way than (@[0-9a-f]+)'s")
+
+def settle_branch(args):
+    """A thread continued on two devices has two versions, and Atuin won't pick one. Ask which to
+    continue. Atuin's --print refuses before writing anything, so this check is read-only."""
+    if any(a in args for a in ("--in", "--fork", "--as-is", "--switch")):
+        return args
+    p = subprocess.run(args[:2] + ["--print"] + args[2:], capture_output=True, text=True)
+    m = DIVERGED.search(p.stderr)
+    if not m:
+        return args
+    host = m.group(1)
+    there = device_name(host[1:])
+    here = device_name(here_id()) if here_id() else "this device"
+    pick = choose(f"Continued on both {here} and {there} since they last synced", [
+        (f"Continue from {there}'s latest (recommended)", "latest"),
+        (f"Continue {here}'s version instead", "as-is")])
+    if pick == "as-is":
+        return args[:2] + ["--as-is"] + args[2:]
+    if pick != "latest":
+        return None
+    # Same session if Atuin can switch this copy in place (done now, while ar is on screen);
+    # if it refuses, the same conversation opens as a new session instead (Atuin's fork).
+    p = subprocess.run(args[:2] + ["--print", "--switch", "--branch", host] + args[2:], capture_output=True, text=True)
+    return args if p.returncode == 0 else args[:2] + ["--fork", "--branch", host] + args[2:]
+
+NAME_FLAG = {"claude-code": " --name ", "pi": " --name "}  # Codex has no flag to name a session
+
+def command(agent, model, effort, args, name=""):
+    """The agent's own command line: Atuin builds it (cd + its template), then the model is
+    swapped and the effort added. Note --print with --in or --fork writes the new session."""
+    p = subprocess.run(args[:2] + ["--print"] + args[2:], stdout=subprocess.PIPE, text=True)
+    cmd = (p.stdout.strip().splitlines() or [""])[-1]
+    if p.returncode != 0 or not cmd: return None
+    if model != "atuin":
+        cmd = re.sub(r"\s--model[= ]+\S+", "", cmd) + ("" if model == "default" else " --model " + shlex.quote(model))
+    return cmd + effort_args(agent, effort) + (NAME_FLAG[agent] + shlex.quote(name) if name else "")
+
+def run(agent, model, effort, args, name=""):
+    if model == "atuin" and effort == "default" and not name:
+        os.execv(ATUIN, args)
+    cmd = command(agent, model, effort, args, name)
+    if not cmd: return 1
+    os.execv("/bin/sh", ["sh", "-c", exec_last(cmd)])
+
+def exec_last(cmd):
+    """Atuin's command is "cd -- DIR && agent ...": exec the agent so the shell steps aside and the
+    agent is the terminal's own process. Rex names a tab from the title only when the agent set it."""
+    m = re.match(r"(cd -- (?:'(?:[^']|'\\'')*'|\S+) && )(.*)$", cmd, re.S)
+    head, rest = (m.group(1), m.group(2)) if m else ("", cmd)
+    return cmd if rest.startswith("exec ") else head + "exec " + rest
+
+def copy_text(text):
+    """Put text on the clipboard: the system's tool, else OSC 52 through the terminal."""
+    for tool in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        if shutil.which(tool[0]) and (tool[0] != "wl-copy" or os.environ.get("WAYLAND_DISPLAY")) \
+                and (tool[0] != "xclip" or os.environ.get("DISPLAY")):
+            subprocess.run(tool, input=text, text=True)
+            return
+    import base64
+    with open("/dev/tty", "w") as tty:  # works over SSH in terminals that allow OSC 52
+        tty.write("\033]52;c;" + base64.b64encode(text.encode()).decode() + "\a")
+
+def remove_stale():
+    """Delete temp folders left by pickers that were killed (their socket no longer answers)."""
+    base = tempfile.gettempdir()
+    for name in os.listdir(base):
+        if not name.startswith("atuin-ar-"): continue
+        path = os.path.join(base, name)
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(0.2); s.connect(os.path.join(path, "ar.sock"))
+        except OSError:
+            shutil.rmtree(path, ignore_errors=True)
+
+def main(argv):
+    if argv[:1] == ["--menu"]:
+        popup(argv[1]); return 0
+    # `atuin ai-sessions …`: Atuin runs atuin-<name> from PATH for commands it doesn't have.
+    direct = os.path.basename(sys.argv[0]) == "atuin-ai-sessions"
+    if direct and argv[:1] == ["sync"]:
+        os.execv(ATUIN, [ATUIN, "sync"] + argv[1:])
+    q = argv[argv.index("--q") + 1] if "--q" in argv else ""
+    if "--print" in argv:
+        p = Picker()
+        if "--all" in argv: p.state["tiny"] = True
+        sys.stdout.write("\n\n".join(p.rows(q)) + "\n")
+        return 0
+
+    query = " ".join(a for a in argv if not a.startswith("-"))
+    for sig in (signal.SIGHUP, signal.SIGTERM):  # tab closed: still run the cleanup below
+        signal.signal(sig, lambda *_: sys.exit(1))
+    remove_stale()
+    tmp = tempfile.mkdtemp(prefix="atuin-ar-")  # 0700: only this user can reach the sockets
+    sock, fzf_sock, key = os.path.join(tmp, "ar.sock"), os.path.join(tmp, "fzf.sock"), secrets.token_hex(16)
+    refresh = ("reload(" + shell_ask("rows\\t%s", "{q}") + ")+transform-header("
+               + shell_ask("header\\t%s", "{q}") + ")")
+
+    def push(_):
+        post(fzf_sock, key, refresh)
+
+    picker = Picker(push)
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            line = self.rfile.readline().decode()
+            with picker.lock:
+                out = picker.handle(line)
+            self.wfile.write(out.encode())
+
+    server = socketserver.ThreadingUnixStreamServer(sock, Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(os.environ, AR_SOCK=sock, FZF_API_KEY=key)
+    os.environ["AR_SOCK"] = sock  # the Options menu, when opened from Home, runs in this process
+    chosen_plan = None
+    screen = "sessions" if query or direct else picker.opts["start"]
+    try:
+        while screen != "quit":
+            if screen == "hub":
+                screen = hub(picker, os.path.join(tmp, "hub.sock"), key, env)
+            elif screen == "options":
+                popup("options")
+                screen = "hub"
+            elif screen == "configs":
+                screen = configs(picker.opts)
+            else:
+                screen, query, chosen_plan = sessions(picker, query, refresh, fzf_sock, env)
+    finally:
+        server.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+    if picker.opts["remember"]:  # keep this run's sort and filters for the next one
+        save_options(dict(picker.opts, state=picker.state))
+    return run(*chosen_plan) if chosen_plan else 0
+
+def configs_status():
+    """One line for Home: sync state and when it last ran (agent-config writes conflicts.json each sync)."""
+    if not os.access(AGENT_CONFIG, os.X_OK): return "not set up (agent-config)"
+    f = os.path.expanduser("~/.local/state/agent-config/conflicts.json")
+    try:
+        n, at = len(json.load(open(f))), datetime.fromtimestamp(os.path.getmtime(f)).astimezone()
+    except (OSError, ValueError):
+        return "never synced"
+    return (f"✕ {n} conflict" + ("s" if n > 1 else "") if n else "● synced") + " · " + short_time(at, datetime.now().astimezone())
+
+def sessions_status(picker):
+    """One line for Home: thread count, and when Atuin last synced (its meta.db, read-only)."""
+    n = f"{len(picker.by_id)} threads"
+    try:
+        db = sqlite3.connect("file:" + os.path.expanduser("~/.atuin/data/meta.db") + "?mode=ro", uri=True)
+        at = when(db.execute("select value from meta where key = 'last_sync_time'").fetchone()[0].replace("Z", "+00:00"))
+    except (sqlite3.Error, TypeError, ValueError):
+        return n
+    now = datetime.now().astimezone()
+    return n + " · " + ("● synced · " if now - at < timedelta(hours=1) else "◌ last sync ") + short_time(at, now)
+
+def post(sock, key, action):
+    """Ask a running fzf to do something (its --listen socket, protected by an API key)."""
+    body = action.encode()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(sock)
+            s.sendall(f"POST / HTTP/1.1\r\nHost: fzf\r\nX-API-Key: {key}\r\nContent-Length: {len(body)}"
+                      "\r\nConnection: close\r\n\r\n".encode() + body)
+            s.recv(1024)
+    except OSError:
+        pass  # fzf already closed, or not listening yet
+
+def hub_rows(picker):
+    status = {"sessions": sessions_status(picker), "configs": configs_status(), "options": ""}
+    return "\n".join(f"{sid}\t  {title:<18}  \033[2m{desc:<50}\033[0m  {status[sid]}" for sid, title, desc in SECTIONS)
+
+def hub(picker, sock, key, env):
+    """Home: pick a section. Returns the section, or "quit". While it's open, the status column
+    is checked every 2 s and redrawn when a sync (or the passing time) changes it."""
+    k = keys(picker.opts)
+    rows = hub_rows(picker)
+    stop = threading.Event()
+    def watch():
+        last = rows
+        while not stop.wait(2):
+            with picker.lock:
+                now = hub_rows(picker)
+            if now != last:
+                last = now
+                post(sock, key, "reload-sync(" + shell_ask("hub") + ")")
+    threading.Thread(target=watch, daemon=True).start()
+    p = subprocess.run(
+        ["fzf", "--no-input", "--ansi", "--layout=reverse", "--border=rounded", "--border-label= ar ",
+         f"--listen-unsafe={sock}", "--track", "--id-nth=1",
+         "--highlight-line", "--no-info", "--delimiter=\t", "--with-nth=2..", "--bind=ctrl-g:ignore",
+         "--footer=" + f"{k['hub.open']} open · ↑/↓ move · {k['hub.quit']} quit",
+         "--bind", k["hub.open"] + ":become(printf 'open\\t%s\\n' {1})",
+         "--bind", k["hub.quit"] + ":become(printf 'quit\\n')"] + unbound(k, "hub"),
+        input=rows, stdout=subprocess.PIPE, text=True, env=env)
+    stop.set()
+    out = p.stdout.strip().split("\t")
+    return out[1] if p.returncode == 0 and out[0] == "open" and len(out) > 1 else "quit"
+
+def configs(opts):
+    """The agent-config browser. Its back key returns 0 (back to Home); Ctrl+C quits ar."""
+    if not os.access(AGENT_CONFIG, os.X_OK): return "hub"
+    k = keys(opts)
+    p = subprocess.run([AGENT_CONFIG, "view"] + [f"{a}={k['configs.' + a]}" for a in ("edit", "sync", "refresh")]
+                       + ["back=" + k["back"]])
+    return "hub" if p.returncode == 0 else "quit"
+
+def sessions_footer(picker):
+    """The AI sessions key hints; show hidden carries its current state, (on) or (off)."""
+    k = keys(picker.opts)
+    return (f"type to search · \"phrase\" · agent: m: b: dev: · {k['sessions.inspect']} inspect · {k['back']} home\n"
+            f"{k['sessions.resume']} resume · {k['sessions.resume_as']} resume as… · {k['sessions.fork']} fork · "
+            f"{k['sessions.copy']} copy command\n"
+            f"{menu_hint(picker.opts)} · {k['sessions.refresh']} refresh · {k['sessions.reset']} reset · "
+            f"{k['sessions.hide']} hide · {k['sessions.showhidden']} show hidden ({'on' if picker.show_hidden else 'off'})")
+
+def sessions(picker, query, refresh, fzf_sock, env):
+    """The thread list. Returns (next screen, query, plan to run)."""
+    while True:  # back here when a chooser after Enter is cancelled
+        k = keys(picker.opts)
+        def act(name): return f"become(printf '{name}\\t%s\\t%s\\n' {{1}} {{q}})"
+        fzf = subprocess.run(
+            ["fzf", "--read0", "--ansi", "--layout=reverse", "--gap", "--highlight-line",
+             "--delimiter=\t", "--with-nth=2..", "--no-sort", "--disabled", "--query", query,
+             f"--listen-unsafe={fzf_sock}", "--prompt=threads> ", "--info=inline-right",
+             "--header", picker.header(query), "--bind", "change:" + refresh,
+             "--footer=" + sessions_footer(picker),
+             "--bind", k["sessions.hide"] + ":execute-silent(" + shell_ask("hide\\t%s", "{1}") + ")+" + refresh,
+             "--bind", k["sessions.showhidden"] + ":execute-silent(" + shell_ask("showhidden") + ")+" + refresh
+             + "+transform-footer(" + shell_ask("footer") + ")",
+             "--bind", k["sessions.resume"] + ":" + act("resume"),
+             "--bind", k["sessions.resume_as"] + ":" + act("ask"),
+             "--bind", k["sessions.fork"] + ":" + act("fork"),
+             "--bind", k["back"] + ":" + act("back"),
+             "--bind", k["sessions.copy"] + ":transform(" + shell_ask("copy\\t%s", "{1}") + ")",
+             "--preview", f"{ATUIN} threads show {{1}} --style plain",
+             "--preview-window=right,55%,wrap" + ("" if picker.opts["preview"] else ",hidden"),
+             "--bind", k["sessions.inspect"] + ":toggle-preview", "--bind=ctrl-g:ignore",
+             "--bind", f"{k['sessions.sort']}:execute({ME} --menu sort)+" + refresh,
+             "--bind", f"{k['sessions.filter']}:execute({ME} --menu filter)+" + refresh,
+             "--bind", f"{k['sessions.options']}:execute({ME} --menu options)+" + refresh,
+             "--bind", k["sessions.refresh"] + ":execute-silent(" + shell_ask("refresh") + ")+" + refresh,
+             "--bind", k["sessions.reset"] + ":execute-silent(" + shell_ask("reset") + ")+" + refresh]
+            + unbound(k, "sessions"),
+            input="\0".join(picker.rows(query)) + "\0", stdout=subprocess.PIPE, text=True, env=env)
+        action, chosen, query = (fzf.stdout.rstrip("\n").split("\t", 2) + ["", "", ""])[:3] \
+            if fzf.returncode == 0 else ("quit", "", query)
+        if action in ("quit", "back"): return ("hub" if action == "back" else "quit"), query, None
+        if not chosen.strip(): continue  # nothing highlighted (empty list)
+        p = plan(picker, chosen.strip(), ask=action == "ask", fork=action == "fork")
+        if p: return "quit", query, p
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

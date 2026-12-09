@@ -1,0 +1,94 @@
+# ar
+
+A fast terminal picker for resuming AI agent sessions (Claude Code, Codex, Pi) synced by
+[Atuin](https://atuin.sh). Search every conversation, see where and when each one ran, and
+pick up any session on any of your devices.
+
+> Early days: a guided setup (`ar setup`) and a Homebrew install are being built. For now,
+> install by hand as below.
+
+## Needs
+
+- Atuin 18.25 or newer, with threads turned on (`[threads] enabled = true` in `~/.atuin/config.toml`)
+  and syncing between your devices
+- Python 3.9+, [fzf](https://github.com/junegunn/fzf) 0.75+, and `nc` with Unix socket support (`-U`)
+
+## Install
+
+```sh
+git clone https://github.com/SciaticHornet77/ar.git
+cd ar && ./install.sh
+```
+
+This links `ar` into `~/.local/bin` and adds `ar` to fish and bash. Then name your devices in
+`~/.config/atuin-ar/devices.json`. The key is the last 8 hex characters of each device's Atuin
+host ID (shown as `@xxxxxxxx` until named):
+
+```sh
+python3 -c "import sqlite3,os;print(sqlite3.connect(os.path.expanduser('~/.atuin/data/meta.db')).execute(\"select value from meta where key='host_id'\").fetchone()[0][-8:])"
+```
+
+## Use
+
+`ar` opens on **Home**: **AI sessions** and **Options**. Enter opens a section, Esc returns to
+Home, q on Home quits, Ctrl+C quits anywhere. Options > Start in can open straight into a
+section, and `ar <search>` always opens AI sessions with that search.
+
+The same commands work through Atuin, which runs `atuin-<name>` from PATH:
+
+| Command | Does |
+|---|---|
+| `atuin ar` | Same as `ar` |
+| `atuin ai-sessions [search]` | Straight to AI sessions |
+| `atuin ai-sessions sync` | Sync now (`atuin sync`) |
+
+### AI sessions
+
+Each session shows its title, agent and model, the device it started on, folder and branch,
+when it was created and last used, size, what it was continued or forked from, and the last
+reply. Enter resumes through `atuin resume`, so Atuin's sync catch-up and `[threads.resume]`
+settings still apply.
+
+| Key or input | Does |
+|---|---|
+| Typing | Live search across whole conversations and the row details |
+| `"phrase"` | Words together, in order |
+| `agent:` / `a:`, `m:`, `b:`, `dev:` / `d:` | Filter by agent, model, branch, device |
+| Enter / Alt+Enter | Resume / choose agent, model and effort for this resume only |
+| Ctrl+K | Fork: a copy to continue, the original stays as it is |
+| Ctrl+Y | Copy the command Enter would run |
+| Ctrl+O | Show the session's details |
+| Ctrl+S / Ctrl+F / Ctrl+T | Sort / filter / options menus |
+| Ctrl+D / Ctrl+H | Hide a session / show hidden sessions (hiding syncs between devices) |
+| Ctrl+R / Ctrl+X | Reload / reset sort and filters |
+
+Every key can be changed in Options > Shortcuts.
+
+If a session was continued on two devices separately, `ar` offers to continue from the other
+device's latest version (switching in place when possible, otherwise forking), or to keep this
+device's version.
+
+Options (saved in `~/.config/atuin-ar/options.json`) cover which agent and model to resume in,
+sync catch-up, time and date formats (including a custom format with live preview, 24 h or
+12 h clock), remembering sort and filters, the last-reply line and the details pane.
+
+Resumed sessions are named after the session's title, so terminals that show the window title
+show the session name.
+
+### Configs & skills (optional)
+
+If an `agent-config` command is installed, Home also shows a Configs & skills section that
+browses it. Without it, the section is hidden.
+
+## How it stays fast
+
+While open, `ar` keeps one process holding the session list in memory and answers each
+keystroke over a private Unix socket, in under 10 ms. Its sockets live in a per-run temporary
+folder only you can open, and fzf's control socket also requires a random key.
+
+It reads Atuin's search index (`~/.atuin/data/threads.db`) read-only. If a future Atuin
+changes that layout, it falls back to `atuin threads search`.
+
+## License
+
+MIT
