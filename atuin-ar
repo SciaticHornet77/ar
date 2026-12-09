@@ -20,7 +20,9 @@ from datetime import datetime, timedelta
 
 ATUIN = shutil.which("atuin") or next((p for p in map(os.path.expanduser, (
     "~/.local/bin/atuin", "~/.atuin/bin/atuin", "~/.cargo/bin/atuin")) if os.access(p, os.X_OK)), "atuin")
-ME = os.path.realpath(__file__)
+# How fzf's key bindings run this program again (the pop-up menus): through this same Python, so
+# it works as a script in a git checkout and as a package installed with `uv tool install`.
+ME = " ".join(shlex.quote(a) for a in (sys.executable or "python3", "-IS", os.path.realpath(__file__)))
 def _devices():
     """Device names live outside the repo, in ~/.config/atuin-ar/devices.json:
     {"<last 8 hex of an Atuin host ID>": ["Name", <ANSI colour, e.g. 36>]}."""
@@ -56,7 +58,8 @@ OPTION_DEFAULTS = {"showhidden": False, "start": "hub", "clock": "24", "times": 
 
 # --- Home: ar's sections. A new section is one row here and one branch in main() ----------
 AGENT_CONFIG = shutil.which("agent-config") or os.path.expanduser("~/.local/bin/agent-config")
-HAS_CONFIGS = os.access(AGENT_CONFIG, os.X_OK)  # Configs & skills only shows with agent-config installed
+# Configs & skills only shows once agent-config is installed and set up on this device (it has a name).
+HAS_CONFIGS = os.access(AGENT_CONFIG, os.X_OK) and os.path.isfile(os.path.expanduser("~/.config/agent-config/machine"))
 SECTIONS = [("sessions", "AI sessions", "Resume, fork and search your agent threads"),
             ("configs", "Configs & skills", "Settings and skills synced between your devices"),
             ("options", "Options", "How ar behaves, where it starts, its shortcuts")]
@@ -1200,6 +1203,10 @@ def remove_stale():
 def main(argv):
     if argv[:1] == ["--menu"]:
         popup(argv[1]); return 0
+    if argv[:1] == ["--setup"]:  # the installer's checks and setup (for a `uv tool install`)
+        here = os.path.dirname(os.path.realpath(__file__))
+        env = dict(os.environ, AR_BIN=os.path.abspath(sys.argv[0]))
+        return subprocess.run(["sh", os.path.join(here, "install.sh")], env=env).returncode
     # `atuin ai-sessions …`: Atuin runs atuin-<name> from PATH for commands it doesn't have.
     direct = os.path.basename(sys.argv[0]) == "atuin-ai-sessions"
     if direct and argv[:1] == ["sync"]:
@@ -1387,5 +1394,8 @@ def sessions(picker, query, refresh, fzf_sock, env):
         p = plan(picker, chosen.strip(), ask=action == "ask", fork=action == "fork")
         if p: return "quit", query, p
 
-if __name__ == "__main__":
+def cli():  # the entry point of the `atuin-ar` and `atuin-ai-sessions` commands (pyproject.toml)
     sys.exit(main(sys.argv[1:]))
+
+if __name__ == "__main__":
+    cli()

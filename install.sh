@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install the `ar` picker from this repo: link it into ~/.local/bin and set up `ar` for
+# Install the `ar` picker: from a git checkout, `./install.sh` links it into ~/.local/bin;
+# installed with `uv tool install`, run `atuin-ar --setup`. Then it sets up `ar` for
 # fish, bash and zsh. On macOS and Linux it offers to install anything missing (Python,
 # netcat, fzf, Atuin), asking first. On Windows, run it inside WSL. Safe to re-run.
 set -eu
@@ -96,20 +97,93 @@ else
     fi
 fi
 
-mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin-ar"
-ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
-ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]
+# The program: in a git checkout, linked into ~/.local/bin; installed as a package (uv tool install),
+# uv has put the commands on PATH already and `atuin-ar --setup` says where (AR_BIN).
+mkdir -p "$HOME/.config/atuin-ar"
+if [ -e "$here/atuin-ar" ]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
+    ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]
+    bin="$HOME/.local/bin/atuin-ar"
+else
+    bin="${AR_BIN:?run this through: atuin-ar --setup}"
+fi
 if [ ! -e "$HOME/.config/atuin-ar/devices.json" ]; then
     cp "$here/devices.example.json" "$HOME/.config/atuin-ar/devices.json"
     echo "Name your devices in ~/.config/atuin-ar/devices.json (see README)."
 fi
 
-# The `ar` command: a fish function, and an alias for bash and zsh.
+# agent-config (optional): keep agent configs and skills the same on every device, through Atuin.
+if [ -e "$here/agent-config" ]; then
+    ln -sfn "$here/agent-config" "$HOME/.local/bin/agent-config"
+    ln -sfn "$here/agent-config" "$HOME/.local/bin/atuin-agent-config"  # atuin agent-config …
+    acbin="$HOME/.local/bin/agent-config"
+else
+    acbin="$(dirname "$bin")/agent-config"  # installed beside atuin-ar by the package
+fi
+ask_no() {  # ask "question" -> no unless answered y
+    [ -t 0 ] || return 1
+    printf '%s [y/N] ' "$1"; read -r a || return 1
+    case "$a" in [yY]*) return 0;; esac; return 1
+}
+acdir="$HOME/.config/agent-config"
+if [ ! -s "$acdir/machine" ] && [ -x "$acbin" ] && [ -t 0 ]; then
+    echo "agent-config can keep your agents' configs and skills (Claude Code, Codex, Pi) the same on"
+    echo "every device, through Atuin's encrypted sync, every 15 minutes. On a device's first sync, what"
+    echo "is already in sync wins (this device's files are backed up first)."
+    if ask_no "Sync agent configs and skills on this device?"; then
+        name=$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z'); name=${name:-device}
+        printf 'Name for this device [%s]: ' "$name"; read -r n || n=""; name=${n:-$name}
+        mkdir -p "$acdir" "$HOME/.local/state/agent-config"
+        echo "$name" > "$acdir/machine"
+    fi
+fi
+if [ -s "$acdir/machine" ] && [ -x "$acbin" ]; then  # (re)write the 15-minute timer for this install
+    P="$(dirname "$acbin"):$(dirname "$(command -v atuin)"):$(dirname "$(command -v fzf)"):/usr/local/bin:/usr/bin:/bin"
+    LOG="$HOME/.local/state/agent-config/sync.log"; mkdir -p "$(dirname "$LOG")"
+    if [ "$(uname -s)" = Darwin ]; then
+        PL="$HOME/Library/LaunchAgents/local.agent-config.plist"; mkdir -p "$(dirname "$PL")"
+        cat > "$PL" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.agent-config</string>
+  <key>ProgramArguments</key><array><string>$acbin</string><string>sync</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$P</string></dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+        launchctl bootout "gui/$(id -u)/local.agent-config" 2>/dev/null || true
+        launchctl bootstrap "gui/$(id -u)" "$PL"
+    elif command -v systemctl >/dev/null; then
+        U="$HOME/.config/systemd/user"; mkdir -p "$U"
+        printf '[Unit]\nDescription=Sync agent configs and skills through Atuin\n\n[Service]\nType=oneshot\nEnvironment=PATH=%s\nExecStart=%s sync\nStandardOutput=append:%s\nStandardError=append:%s\n' \
+            "$P" "$acbin" "$LOG" "$LOG" > "$U/agent-config.service"
+        printf '[Unit]\nDescription=Sync agent configs every 15 minutes\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=15min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
+            > "$U/agent-config.timer"
+        systemctl --user daemon-reload && systemctl --user enable --now agent-config.timer
+    else
+        echo "Note: no launchd or systemd here; run 'agent-config sync' yourself (or from cron) to sync configs."
+    fi
+    echo "agent-config syncs every 15 minutes as '$(cat "$acdir/machine")'. Browse it in ar > Configs & skills."
+fi
+
+# The `ar` command: a fish function, and an alias for bash and zsh. Not a program named `ar`:
+# that name belongs to the system's archive tool, which compilers and make call.
 if [ -d "$HOME/.config/fish" ]; then
     mkdir -p "$HOME/.config/fish/functions"
-    ln -sfn "$here/ar.fish" "$HOME/.config/fish/functions/ar.fish"
+    fn="$HOME/.config/fish/functions/ar.fish"
+    if [ -e "$here/ar.fish" ]; then
+        ln -sfn "$here/ar.fish" "$fn"
+    else
+        rm -f "$fn"  # it may be a link into an old checkout: replace it, don't write through it
+        printf "function ar --description 'Pick and resume an Atuin thread'\n    '%s' \$argv\nend\n" "$bin" >"$fn"
+    fi
 fi
-line="alias ar='$HOME/.local/bin/atuin-ar'"
+line="alias ar='$bin'"
 for rc in .bashrc .zshrc; do
     f="$HOME/$rc"
     if [ ! -f "$f" ]; then  # create .zshrc only when zsh is the login shell
@@ -124,11 +198,11 @@ for rc in .bashrc .zshrc; do
     fi
 done
 case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) echo "Note: add ~/.local/bin to your PATH for 'atuin ar' (the ar command works without it).";;
+    *":$(dirname "$bin"):"*) ;;
+    *) echo "Note: add $(dirname "$bin") to your PATH for 'atuin ar' (the ar command works without it).";;
 esac
 
-if out=$("$HOME/.local/bin/atuin-ar" --print 2>&1 >/dev/null); then
+if out=$("$bin" --print 2>&1 >/dev/null); then
     echo "ar installed; open a new shell and run: ar"
 else
     echo "ar is installed, but it can't list your sessions yet:"

@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Keep agent configs and skills the same on every device, through Atuin's encrypted key-value store.
+
+agent-config sync            pull other devices' changes, push this device's (run by the 15-minute timer)
+agent-config                 browse what is synced, as a tree (enter edits a file)
+agent-config status          what sync would do, without doing it
+agent-config resolve KEY mine|theirs   settle a conflict, then sync
+"""
+import base64, fcntl, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/agent-config")
+STATE = os.path.join(HOME, ".local/state/agent-config")
+BASE = os.path.join(STATE, "base")          # last synced value of each key, for three-way comparison
+PREV = os.path.join(STATE, "prev")          # the file as it was before sync last overwrote or deleted it
+CONFLICTS = os.path.join(STATE, "conflicts.json")
+NS = "agent-config"
+MAX = 2 * 1024 * 1024
+ATUIN = shutil.which("atuin") or os.path.join(HOME, ".local/bin/atuin")
+
+# label: where it lives, how it is shared.
+#   dir:   every file inside is synced (new skills are picked up automatically)
+#   local: settings keys that stay per device; the rest of the file is shared
+#   own:   this device's own copy, backed up under "<device>/<label>" but never sent to other devices
+#   own_files: files inside a shared folder that are per device
+ENTRIES = [
+    {"label": "claude/CLAUDE.md", "path": "~/.claude/CLAUDE.md"},
+    {"label": "claude/agents", "path": "~/.claude/agents", "dir": True},
+    {"label": "claude/skills", "path": "~/.claude/skills", "dir": True, "skip": {"synced"}},
+    {"label": "claude/commands", "path": "~/.claude/commands", "dir": True},
+    {"label": "claude/output-styles", "path": "~/.claude/output-styles", "dir": True},
+    {"label": "claude/rules", "path": "~/.claude/rules", "dir": True},
+    {"label": "claude/settings.json", "path": "~/.claude/settings.json",
+     "local": [["hooks"], ["statusLine"]]},
+    {"label": "pi/APPEND_SYSTEM.md", "path": "~/.pi/agent/APPEND_SYSTEM.md"},
+    {"label": "pi/AGENTS.md", "path": "~/.pi/agent/AGENTS.md"},
+    {"label": "pi/mcp.json", "path": "~/.pi/agent/mcp.json"},
+    {"label": "pi/skills", "path": "~/.pi/agent/skills", "dir": True},
+    {"label": "pi/prompts", "path": "~/.pi/agent/prompts", "dir": True},
+    {"label": "pi/agents", "path": "~/.pi/agent/agents", "dir": True},
+    {"label": "pi/themes", "path": "~/.pi/agent/themes", "dir": True},
+    {"label": "pi/extensions", "path": "~/.pi/agent/extensions", "dir": True},
+    {"label": "pi/settings.json", "path": "~/.pi/agent/settings.json",
+     "local": [["deviceId"], ["defaultProvider"], ["defaultModel"], ["enabledModels"],
+               ["lastChangelogVersion"], ["extensionChangelogVersions"],
+               ["subagents", "defaultModel"], ["subagents", "agentOverrides", "*", "model"]]},
+    {"label": "codex/AGENTS.md", "path": "~/.codex/AGENTS.md"},
+    {"label": "codex/prompts", "path": "~/.codex/prompts", "dir": True},
+    {"label": "codex/skills", "path": "~/.codex/skills", "dir": True},
+    {"label": "agents/skills", "path": "~/.agents/skills", "dir": True},
+    {"label": "atuin-ar/devices.json", "path": "~/.config/atuin-ar/devices.json"},
+    # Per device: backed up, not shared.
+    {"label": "claude/settings.json", "path": "~/.claude/settings.json", "own": True},
+    {"label": "pi/settings.json", "path": "~/.pi/agent/settings.json", "own": True},
+    {"label": "codex/config.toml", "path": "~/.codex/config.toml", "own": True},
+    {"label": "codex/hooks.json", "path": "~/.codex/hooks.json", "own": True},
+    {"label": "codex/rules", "path": "~/.codex/rules", "dir": True, "own": True},
+    {"label": "claude/hooks", "path": "~/.claude/hooks", "dir": True, "own": True},
+    {"label": "atuin/config.toml", "path": next((p for p in ("~/.atuin/config.toml", "~/.config/atuin/config.toml")
+                                                 if os.path.exists(os.path.expanduser(p))), "~/.config/atuin/config.toml"), "own": True},
+    {"label": "atuin-ar/options.json", "path": "~/.config/atuin-ar/options.json", "own": True},
+    {"label": "fish/config.fish", "path": "~/.config/fish/config.fish", "own": True},
+    {"label": "rex", "path": "~/.config/rex", "dir": True, "own": True},
+]
+# Files inside shared folders that differ per device (an extension written for this machine, say):
+# their names, one per line, in ~/.config/agent-config/own-files. Backed up, never sent.
+try:
+    OWN_FILES = {ln.strip() for ln in open(os.path.join(CONF, "own-files")) if ln.strip() and not ln.startswith("#")}
+except OSError:
+    OWN_FILES = set()
+for _e in ENTRIES:
+    if _e.get("dir") and not _e.get("own"):
+        _e["own_files"] = set(_e.get("own_files", ())) | OWN_FILES
+SHARED_ROOTS = {e["label"].split("/")[0] for e in ENTRIES if not e.get("own")}
+SKIP_NAMES = {".DS_Store", "node_modules", ".git", "__pycache__"}
+SECRET = re.compile(r"sk-[A-Za-z0-9_-]{20,}|sk-ant-|ghp_[A-Za-z0-9]{20,}|github_pat_|xox[abp]-|AKIA[0-9A-Z]{16}"
+                    r"|-----BEGIN [A-Z ]*PRIVATE KEY|\"(api_?key|access_token|refresh_token|password)\"\s*:\s*\"[^\"]{8,}")
+
+
+def machine():
+    try:
+        return open(os.path.join(CONF, "machine")).read().strip()
+    except OSError:
+        sys.exit("agent-config: not set up on this device yet: run `atuin-ar --setup` (or ./install.sh)\n"
+                 "and say yes to syncing agent configs (no device name in ~/.config/agent-config/machine)")
+
+
+# ---------- settings files: shared part and per-device part ----------
+
+def flat(d, p=()):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict) and v:
+            out.update(flat(v, p + (k,)))
+        else:
+            out[p + (k,)] = v
+    return out
+
+
+def unflat(f):
+    out = {}
+    for path, v in f.items():
+        d = out
+        for k in path[:-1]:
+            d = d.setdefault(k, {})
+        d[path[-1]] = v
+    return out
+
+
+def is_local(path, patterns):
+    return any(len(path) >= len(p) and all(b in ("*", a) for a, b in zip(path, p)) for p in patterns)
+
+
+def shared_json(text, patterns):
+    f = flat(json.loads(text))
+    return json.dumps(unflat({p: v for p, v in f.items() if not is_local(p, patterns)}),
+                      indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def merged_json(live_text, shared_text, patterns):
+    keep = {p: v for p, v in flat(json.loads(live_text)).items() if is_local(p, patterns)} if live_text else {}
+    f = flat(json.loads(shared_text))
+    f.update(keep)
+    return json.dumps(unflat(f), indent=2, ensure_ascii=False) + "\n"
+
+
+# ---------- values: file content plus the executable bit ----------
+
+def pack(data, x):
+    return json.dumps({"x": int(x), "d": base64.b64encode(data).decode()}, sort_keys=True)
+
+
+def unpack(v):
+    o = json.loads(v)
+    return base64.b64decode(o["d"]), bool(o["x"])
+
+
+# ---------- what is here, and where each key lives ----------
+
+def walk(root, skip):
+    for d, dirs, files in os.walk(root, followlinks=True):
+        dirs[:] = sorted(n for n in dirs if n not in skip and n not in SKIP_NAMES and not n.endswith(".app") and not n.startswith("."))
+        for n in sorted(files):
+            if n not in SKIP_NAMES and not n.endswith(".lock"):
+                yield os.path.relpath(os.path.join(d, n), root)
+
+
+def local_items(me):
+    """key -> (value, live path, entry) for everything present on this device."""
+    items = {}
+    for e in ENTRIES:
+        path = os.path.expanduser(e["path"])
+        prefix = me + "/" if e.get("own") else ""
+        if e.get("dir"):
+            if not os.path.isdir(path):
+                continue
+            for rel in walk(path, e.get("skip", set())):
+                fp = os.path.join(path, rel)
+                if os.path.getsize(fp) > MAX:
+                    continue
+                own = prefix or (me + "/" if rel in e.get("own_files", ()) else "")
+                with open(fp, "rb") as fh:
+                    items[own + e["label"] + "/" + rel] = (pack(fh.read(), os.access(fp, os.X_OK)), fp, e)
+        elif os.path.isfile(path):
+            data = open(path, "rb").read()
+            if "local" in e and not e.get("own"):
+                data = shared_json(data.decode(), e["local"]).encode()
+            items[prefix + e["label"]] = (pack(data, os.access(path, os.X_OK)), path, e)
+    return items
+
+
+def where(key):
+    """Live path and entry for a shared key that exists only on another device so far."""
+    for e in ENTRIES:
+        if e.get("own"):
+            continue
+        if key == e["label"]:
+            return os.path.expanduser(e["path"]), e
+        if e.get("dir") and key.startswith(e["label"] + "/"):
+            rel = key[len(e["label"]) + 1:]
+            if rel.split("/")[-1] in e.get("own_files", ()):
+                return None, None
+            return os.path.join(os.path.expanduser(e["path"]), rel), e
+    return None, None
+
+
+# ---------- Atuin ----------
+
+def atuin(*args, data=None):
+    r = subprocess.run([ATUIN, *args], input=data, capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("agent-config: atuin %s failed: %s" % (args[0], r.stderr.strip()[-300:]))
+    return r.stdout
+
+
+def remote_items():
+    keys = [k for k in atuin("kv", "list", "-n", NS).splitlines() if k]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:  # one atuin call per key: run them side by side
+        values = pool.map(lambda k: atuin("kv", "get", "-n", NS, k).rstrip("\n"), keys)
+    return dict(zip(keys, values))
+
+
+# ---------- state ----------
+
+def base_path(key):
+    return os.path.join(BASE, key)
+
+
+def read_base(key):
+    try:
+        return open(base_path(key)).read()
+    except OSError:
+        return None
+
+
+def write_file(path, data, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".agent-config.tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def set_base(key, value):
+    if value is None:
+        if os.path.exists(base_path(key)):
+            os.remove(base_path(key))
+    else:
+        write_file(base_path(key), value.encode())
+
+
+def keep_prev(key, path):
+    if os.path.isfile(path):
+        os.makedirs(os.path.dirname(os.path.join(PREV, key)), exist_ok=True)
+        shutil.copy2(path, os.path.join(PREV, key))
+
+
+def apply_remote(key, value, path, entry):
+    keep_prev(key, path)
+    if value is None:
+        if os.path.isfile(path):
+            os.remove(path)
+        return
+    data, x = unpack(value)
+    if "local" in entry:
+        live = open(path).read() if os.path.isfile(path) else None
+        data = merged_json(live, data.decode(), entry["local"]).encode()
+    old = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    write_file(path, data, (old | 0o111) if x else (old & ~0o111))
+
+
+def first_run_backup(me):
+    os.makedirs(STATE, exist_ok=True)
+    out = os.path.join(STATE, "before-first-sync-%s.tgz" % time.strftime("%Y%m%d-%H%M%S"))
+    with tarfile.open(out, "w:gz") as tar:
+        for e in ENTRIES:
+            p = os.path.expanduser(e["path"])
+            if os.path.exists(p) and not e.get("own"):
+                tar.add(p, arcname=os.path.relpath(p, HOME))
+    return out
+
+
+# ---------- sync ----------
+
+def plan(me, first):
+    local, remote = local_items(me), remote_items()
+    steps = []
+    for key in sorted(set(local) | set(remote)):
+        L = local[key][0] if key in local else None
+        R = remote.get(key)
+        B = read_base(key)
+        own = key.startswith(me + "/")
+        if key.split("/")[0] not in SHARED_ROOTS and not own:
+            action = "other"                           # another device's own copy
+        elif L == R:
+            action = "same" if B == L else "base"
+        elif own:
+            action = "push"
+        elif B == L or (first and R is not None):      # unchanged here (or first sync: what is already there wins)
+            action = "pull"
+        elif B == R:
+            action = "push"
+        else:
+            action = "conflict"
+        if action == "push" and L is not None and SECRET.search(unpack(L)[0].decode("utf-8", "replace")):
+            action = "secret"
+        steps.append((action, key, L, R, local.get(key, (None, None, None))[1:]))
+    return steps
+
+
+def run(dry):
+    me = machine()
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, "lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    first = not os.path.isdir(BASE)
+    if not dry:
+        atuin("sync")
+        if first:
+            print("backed up current files to", first_run_backup(me))
+    conflicts, pushed = {}, False
+    for action, key, L, R, (path, entry) in plan(me, first):
+        if action in ("same", "other"):
+            continue
+        print("%-9s %s" % (action, key))
+        if dry or action == "base":
+            if not dry:
+                set_base(key, L)
+            continue
+        if action == "pull":
+            if path is None:
+                path, entry = where(key)
+            if path is None:
+                continue
+            apply_remote(key, R, path, entry)
+            set_base(key, R)
+        elif action == "push":
+            if L is None:
+                atuin("kv", "delete", "-n", NS, key)
+            else:
+                atuin("kv", "set", "-n", NS, "-k", key, data=L)
+            set_base(key, L)
+            pushed = True
+        elif action == "conflict":
+            conflicts[key] = time.strftime("%Y-%m-%d %H:%M")
+        elif action == "secret":
+            print("          not sent: looks like it contains a key or password")
+    if not dry:
+        if pushed:
+            atuin("sync")
+        write_file(CONFLICTS, json.dumps(conflicts, indent=2).encode())
+        if conflicts:
+            note("%d config conflict(s): run agent-config status" % len(conflicts))
+    return 1 if conflicts else 0
+
+
+def note(msg):
+    print(msg)
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", 'display notification "%s" with title "agent-config"' % msg], capture_output=True)
+    elif shutil.which("notify-send"):
+        subprocess.run(["notify-send", "agent-config", msg], capture_output=True)
+
+
+def resolve(key, side):
+    me = machine()
+    L = local_items(me).get(key, (None,))[0]
+    R = remote_items().get(key)
+    # Setting the base to the side being dropped makes the next sync treat the other side as the change.
+    set_base(key, R if side == "mine" else L)
+    return run(False)
+
+
+# ---------- browsing ----------
+
+GROUPS = {"claude": "Claude Code", "pi": "Pi", "codex": "Codex", "agents": "Shared skills (Codex, Pi)", "atuin-ar": "ar"}
+C = {"g": "\033[32m", "y": "\033[33m", "c": "\033[36m", "r": "\033[31m", "d": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+
+
+def status_of(action, key, L, R, me):
+    if action == "other":
+        return "d", "◌", "backup from " + key.split("/")[0]
+    if key.startswith(me + "/"):
+        return ("d", "◌", "this device only, backed up") if action in ("same", "base") else ("y", "↑", "this device only, backup pending")
+    return {
+        "same": ("g", "●", "synced"), "base": ("g", "●", "synced"),
+        "push": ("y", "↑", "new here, sending" if R is None else "deleted here, sending" if L is None else "changed here, sending"),
+        "pull": ("c", "↓", "new from other device" if L is None else "deleted on other device" if R is None else "changed on other device"),
+        "conflict": ("r", "✕", "conflict: agent-config resolve %s mine|theirs" % key),
+        "secret": ("r", "!", "not sent: looks like it holds a key or password"),
+    }[action]
+
+
+def tree_order(parts):
+    """Folders before files at each level, then by name."""
+    return [(0, p.lower()) for p in parts[:-1]] + [(1, parts[-1].lower())]
+
+
+def rows():
+    me = machine()
+    steps = plan(me, not os.path.isdir(BASE))
+    def group(key):
+        root = key.split("/")[0]
+        if root in GROUPS:
+            return list(GROUPS).index(root), GROUPS[root], key.split("/")[1:]
+        return (len(GROUPS) if root == me else len(GROUPS) + 1), \
+            ("This device (%s), not shared" % me if root == me else "%s, not shared" % root), key.split("/")[1:]
+    out, seen = [], set()
+    for (_, title, parts), (action, key, L, R, _x) in sorted(((group(st[1]), st) for st in steps), key=lambda t: (t[0][0], tree_order(t[0][2]))):
+        if title not in seen:
+            seen.add(title)
+            out.append("%s%s%s\t\t" % (C["b"], title, C["0"]))
+        for i in range(len(parts) - 1):
+            folder = (title, tuple(parts[:i + 1]))
+            if folder not in seen:
+                seen.add(folder)
+                prefix = key[:len(key) - len("/".join(parts[i + 1:]))]
+                out.append("%s▸ %s/\t%s\t" % ("  " * (i + 1), parts[i], prefix))
+        col, mark, word = status_of(action, key, L, R, me)
+        name = "  " * len(parts) + "%s %s" % (mark, parts[-1])
+        out.append("%s%s%s%s %s%s%s\t%s\t" % (C[col], name[:len(name) - len(parts[-1])], C["0"], name[len(name) - len(parts[-1]):].ljust(50 - 2 * len(parts) - 2), C["d"], word, C["0"], key))
+    return "\n".join(out)
+
+
+def path_of(key, me):
+    label = key[len(me) + 1:] if key.startswith(me + "/") else key
+    for e in ENTRIES:
+        if label == e["label"]:
+            return os.path.expanduser(e["path"])
+        if e.get("dir") and label.startswith(e["label"] + "/"):
+            return os.path.join(os.path.expanduser(e["path"]), label[len(e["label"]) + 1:])
+    return None
+
+
+def show(key):
+    me = machine()
+    if not key:
+        return print("Pick a file to see it.")
+    if key.endswith("/"):
+        kids = [k for k in atuin("kv", "list", "-n", NS).splitlines() if k.startswith(key)]
+        return print("%s\n%d synced file(s)\n\n%s" % (key, len(kids), "\n".join(k[len(key):] for k in kids)))
+    path = None if key.split("/")[0] not in SHARED_ROOTS and not key.startswith(me + "/") else path_of(key, me)
+    if path and os.path.isfile(path):
+        data, where_ = open(path, "rb").read(), path.replace(HOME, "~")
+    else:
+        try:
+            data, where_ = unpack(atuin("kv", "get", "-n", NS, key).rstrip("\n"))[0], "stored copy (not on this device)"
+        except (SystemExit, ValueError):
+            return print("%s\nnot on this device yet" % key)
+    e = next((e for e in ENTRIES if e["label"] == key and "local" in e), None)
+    print("%s%s%s\n%s" % (C["b"], key, C["0"], where_))
+    if e:
+        print("%skept per device: %s%s" % (C["d"], ", ".join(".".join(p) for p in e["local"]), C["0"]))
+    print()
+    print("binary file, %d bytes" % len(data) if b"\0" in data[:4096] else data.decode("utf-8", "replace"))
+
+
+VIEW_KEYS = {"edit": "enter", "sync": "ctrl-s", "refresh": "ctrl-r", "back": "esc"}
+
+
+def view(keys=None):
+    """keys: action -> fzf key (ar passes the user's shortcuts). The back key exits with 0, Ctrl+C with 130."""
+    k = dict(VIEW_KEYS, **(keys or {}))
+    fzf = shutil.which("fzf")
+    if not fzf:
+        sys.exit("agent-config: fzf is needed to browse (agent-config status works without it)")
+    me = "%s %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)))
+    # The frame opens at once (styled like ar) and the rows load inside it, with fzf's spinner.
+    p = subprocess.run([fzf, "--ansi", "--border=rounded", "--border-label= Configs & skills ",
+                    "--highlight-line", "--bind", "start:reload(%s rows)" % me, "--delimiter=\t", "--with-nth=1", "--layout=reverse", "--no-sort",
+                    "--tiebreak=index", "--preview", me + " show {2}", "--preview-window=right,55%,wrap",
+                    "--header", "%s edit · %s sync now · %s refresh · %s back\n"
+                    "● synced  ↑ sending  ↓ incoming  ✕ conflict  ◌ not shared (backup)"
+                    % (k["edit"], k["sync"], k["refresh"], k["back"]),
+                    "--bind", "%s:execute(%s edit {2})+reload(%s rows)" % (k["edit"], me, me),
+                    "--bind", "%s:reload(%s sync >/dev/null 2>&1; %s rows)" % (k["sync"], me, me),
+                    "--bind", "%s:reload(%s rows)" % (k["refresh"], me),
+                    "--bind", k["back"] + ":become(true)"]
+                   + [x for n in ("enter", "esc") if n not in k.values() for x in ("--bind", n + ":ignore")],
+                   input="", text=True)
+    sys.exit(0 if p.returncode == 0 else 130)
+
+
+def edit(key):
+    path = path_of(key, machine()) if key and not key.endswith("/") else None
+    if path and os.path.isfile(path):
+        subprocess.run([os.environ.get("EDITOR", "vi"), path])
+
+
+def main():
+    a = sys.argv[1:]
+    if not a and sys.stdout.isatty():
+        return view()
+    if a[:1] == ["view"]:
+        return view(dict(x.split("=", 1) for x in a[1:] if "=" in x))
+    if a[:1] == ["rows"]:
+        return print(rows())
+    if len(a) == 2 and a[0] in ("show", "edit"):
+        return (show if a[0] == "show" else edit)(a[1])
+    if a[:1] == ["sync"]:
+        sys.exit(run(False))
+    if a[:1] == ["status"]:
+        run(True)
+        c = json.load(open(CONFLICTS)) if os.path.exists(CONFLICTS) else {}
+        for k in c:
+            print("conflict since %s: %s  (agent-config resolve %s mine|theirs)" % (c[k], k, k))
+        return
+    if len(a) == 3 and a[0] == "resolve" and a[2] in ("mine", "theirs"):
+        sys.exit(resolve(a[1], a[2]))
+    print(__doc__.strip())
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,10 +2,8 @@
 
 A fast terminal picker for resuming AI agent sessions (Claude Code, Codex, Pi) synced by
 [Atuin](https://atuin.sh). Search every conversation, see where and when each one ran, and
-pick up any session on any of your devices.
-
-> Early days: a guided setup (`ar setup`) and a Homebrew install are being built. For now,
-> install by hand as below.
+pick up any session on any of your devices. Optionally, **agent-config** keeps your agents'
+configs and skills the same on every device too.
 
 ## Needs
 
@@ -39,18 +37,30 @@ If Atuin is already set up, this step is skipped. Change Atuin's settings any ti
 
 ## Install
 
-macOS and Linux:
+With [uv](https://docs.astral.sh/uv/) (macOS and Linux):
+
+```sh
+uv tool install git+https://github.com/SciaticHornet77/ar
+atuin-ar --setup
+```
+
+`uv tool upgrade atuin-ar` updates it later. Or from a git checkout:
 
 ```sh
 git clone https://github.com/SciaticHornet77/ar.git
 cd ar && ./install.sh
 ```
 
-Windows: `ar` needs Unix sockets and a Unix shell, so it runs inside WSL. In PowerShell run
-`wsl --install` (once, then restart), open **Ubuntu** from the Start menu, and run the two
-commands above there. Use `ar` from the Ubuntu tab in Windows Terminal.
+`atuin-ar --setup` and `./install.sh` run the same setup: the checks above, Atuin's setup,
+`ar` for fish, bash and zsh, and, if you say yes, agent-config (below). Run either again any
+time. There's no program called `ar` on your PATH: that name belongs to the system's archive
+tool, which compilers use, so `ar` is a shell alias (bash, zsh) or function (fish) instead.
 
-This links `ar` into `~/.local/bin` and adds `ar` to fish, bash and zsh. Then name your devices in
+Windows: `ar` needs Unix sockets and a Unix shell, so it runs inside WSL. In PowerShell run
+`wsl --install` (once, then restart), open **Ubuntu** from the Start menu, and install there as
+above. Use `ar` from the Ubuntu tab in Windows Terminal.
+
+Then name your devices in
 `~/.config/atuin-ar/devices.json`. The key is the last 8 hex characters of each device's Atuin
 host ID (shown as `@xxxxxxxx` until named):
 
@@ -71,6 +81,7 @@ The same commands work through Atuin, which runs `atuin-<name>` from PATH:
 | `atuin ar` | Same as `ar` |
 | `atuin ai-sessions [search]` | Straight to AI sessions |
 | `atuin ai-sessions sync` | Sync now (`atuin sync`) |
+| `atuin agent-config [sync\|status\|resolve]` | agent-config (below) |
 
 ### AI sessions
 
@@ -109,10 +120,43 @@ sync catch-up, time and date formats (including a custom format with live previe
 Resumed sessions are named after the session's title, so terminals that show the window title
 show the session name.
 
-### Configs & skills (optional)
+### Configs & skills (agent-config, optional)
 
-If an `agent-config` command is installed, Home also shows a Configs & skills section that
-browses it. Without it, the section is hidden.
+agent-config keeps your agents' configs and skills the same on every device, through Atuin's
+encrypted key-value store (`atuin kv`): the same server, key and account as your sessions. Setup
+asks whether to turn it on; then it syncs every 15 minutes (launchd on macOS, a systemd timer on
+Linux), and Home gets a **Configs & skills** section that browses it as a tree.
+
+| What | How it's shared |
+|---|---|
+| Claude Code: `CLAUDE.md`, `agents`, `skills`, `commands`, `output-styles`, `rules` | Same everywhere |
+| Pi: `APPEND_SYSTEM.md`, `AGENTS.md`, `mcp.json`, `extensions`, `skills`, `prompts`, `agents`, `themes` | Same everywhere |
+| Codex: `AGENTS.md`, `prompts`, `skills` (not its built-in `.system` skills); `~/.agents/skills` | Same everywhere |
+| `ar`'s device names | Same everywhere |
+| Claude Code `settings.json` | Shared, except `hooks` and `statusLine` |
+| Pi `settings.json` | Shared, except the provider and models, `deviceId` and changelog bookkeeping |
+| Codex `config.toml`, `hooks.json` and `rules`, Claude Code `hooks`, Atuin's config, `ar`'s options, fish config | Per device: backed up, never sent to another device |
+
+Anything added later to these places (a new skill, command, prompt or extension) is picked up on
+the next sync. Logins, sessions, caches, `.app` bundles and files over 2 MB are never synced,
+and a file that looks like it holds a key or password isn't sent. To keep a file inside a shared
+folder per device (an extension written for one machine, say), list its name in
+`~/.config/agent-config/own-files`, one per line.
+
+Each sync compares this device, the store, and the version both last agreed on. A change on one
+side flows to the other; a change on both sides to the same file is a conflict: the file is left
+alone, a notification appears, and `agent-config resolve <file> mine|theirs` settles it. On a
+device's first sync, what's already in the store wins; this device's files are backed up first,
+in `~/.local/state/agent-config/`, with `prev/` holding each file as it was before sync last
+changed it.
+
+```sh
+agent-config                # browse what's synced (also ar > Configs & skills)
+agent-config status         # what the next sync would do
+agent-config sync           # sync now
+agent-config resolve claude/CLAUDE.md mine|theirs
+./test-agent-config.sh      # two fake devices, touches nothing real
+```
 
 ## How it stays fast
 
