@@ -1082,31 +1082,71 @@ def plan(picker, chosen, ask=False, fork=False, interactive=True):
         if not args: return None
     return agent, model, effort, args, ("" if JUNK_TITLE.match(name) else name)
 
-DIVERGED = re.compile(r"went another way than (@[0-9a-f]+)'s")
+# When Atuin can't simply catch a thread up (it went another way here, this copy has messages sync
+# hasn't got, the agent has it open here, ...), `atuin resume --print` writes nothing and fails with
+# a note: the reason, then the commands that settle it, and the branches when there are several:
+#   <reason>: `--as-is` resumes this copy as it is, `atuin threads resume ID --fork[ --branch B]`
+#   forks it from @HOST's branch, `atuin threads resume ID --switch[ --branch B]` switches this copy
+#   to @HOST's branch; `--branch` picks another:\n  B  @HOST · 20m ago · 12 msgs ...
+AS_IS_NOTE = "`--as-is` resumes this copy as it is"
+FORK_NOTE = re.compile(r"--fork(?: --branch '?([^`'\s]+)'?)?` forks it from (\S+?)'s branch")
+SWITCH_NOTE = re.compile(r"--switch(?: --branch '?([^`'\s]+)'?)?` switches this copy to (\S+?)'s branch")
+BRANCH_LINE = re.compile(r"^  (\S+)  (\S.*?) · (.+?) · (\d+) msgs", re.M)
+
+def branch_owner(host, here):
+    """Atuin's name for a branch's machine (`this machine`, `@3f9a12bc`) as ar shows devices."""
+    return here if host == "this machine" else device_name(host[1:]) if host.startswith("@") else host
 
 def settle_branch(args):
-    """A thread continued on two devices has two versions, and Atuin won't pick one. Ask which to
-    continue. Atuin's --print refuses before writing anything, so this check is read-only."""
+    """Atuin won't pick between two versions of a thread, or resume one it can't catch up: ask what
+    to do instead, from the commands its note offers. Its --print refuses before writing anything,
+    so this check is read-only."""
     if any(a in args for a in ("--in", "--fork", "--as-is", "--switch")):
         return args
     p = subprocess.run(args[:2] + ["--print"] + args[2:], capture_output=True, text=True)
-    m = DIVERGED.search(p.stderr)
-    if not m:
-        return args
-    host = m.group(1)
-    there = device_name(host[1:])
+    if p.returncode == 0 or AS_IS_NOTE not in p.stderr:
+        return args  # resumable, or an error the menu can't help with: Atuin shows it
+    note = p.stderr
+    reason = note[:note.index(AS_IS_NOTE)].rstrip(": \n").splitlines()[-1]
+    reason = re.sub(r"^(?:Error:\s*)?(?:can't resume \S+: )?", "", reason)
     here = device_name(here_id()) if here_id() else "this device"
-    pick = choose(f"Continued on both {here} and {there} since they last synced", [
-        (f"Continue from {there}'s latest (recommended)", "latest"),
-        (f"Continue {here}'s version instead", "as-is")])
-    if pick == "as-is":
-        return args[:2] + ["--as-is"] + args[2:]
-    if pick != "latest":
+    fork, switch = FORK_NOTE.search(note), SWITCH_NOTE.search(note)
+    there = branch_owner((switch or fork).group(2), here) if (switch or fork) else "the other device"
+    if "went another way" in reason:
+        title = f"Continued on both {here} and {there} since they last synced"
+    elif "messages sync hasn't got" in reason:
+        title = f"{here}'s copy has messages that never reached sync"
+    elif "running this session here" in reason:
+        title = reason.replace("here", f"on {here} already")
+    else:
+        title = reason
+    items = []
+    if switch:  # same session, in place; if Atuin then refuses, the same conversation as a new one
+        items.append((f"Continue from {there}'s latest (recommended)", "switch\t" + (switch.group(1) or "")))
+    elif fork:
+        items.append((f"Continue from {there}'s latest, as a new session (recommended)",
+                      "fork\t" + (fork.group(1) or "")))
+    items.append((f"Continue {here}'s version instead", "as-is\t"))
+    first = (switch or fork).group(1) if (switch or fork) else None
+    for i, (sel, host, when, msgs) in enumerate(BRANCH_LINE.findall(note)):
+        if sel == first or (i == 0 and not first) or host == "this machine":
+            continue  # the recommended one is the first line, and this machine's is "as is"
+        items.append((f"New session from {branch_owner(host, here)}'s version · {when} · {msgs} msgs", "fork\t" + sel))
+    pick = choose(title, [(label, value.replace("\t", "|")) for label, value in items])
+    if not pick:
         return None
-    # Same session if Atuin can switch this copy in place (done now, while ar is on screen);
-    # if it refuses, the same conversation opens as a new session instead (Atuin's fork).
-    p = subprocess.run(args[:2] + ["--print", "--switch", "--branch", host] + args[2:], capture_output=True, text=True)
-    return args if p.returncode == 0 else args[:2] + ["--fork", "--branch", host] + args[2:]
+    how, _, sel = pick.partition("|")
+    branch = ["--branch", sel] if sel else []
+    if how == "as-is":
+        return args[:2] + ["--as-is"] + args[2:]
+    if how == "switch":
+        # Switch while ar is on screen; if Atuin refuses, fork from the same branch instead.
+        p = subprocess.run(args[:2] + ["--print", "--switch"] + branch + args[2:], capture_output=True, text=True)
+        if p.returncode == 0:
+            return args
+        if not sel and switch.group(2).startswith("@"):
+            branch = ["--branch", switch.group(2)]  # the branch Atuin would have switched to
+    return args[:2] + ["--fork"] + branch + args[2:]
 
 NAME_FLAG = {"claude-code": " --name ", "pi": " --name "}  # Codex has no flag to name a session
 
