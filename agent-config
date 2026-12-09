@@ -81,7 +81,7 @@ def machine():
     try:
         return open(os.path.join(CONF, "machine")).read().strip()
     except OSError:
-        sys.exit("agent-config: not set up on this device yet: run `atuin-ar --setup` (or ./install.sh)\n"
+        sys.exit("agent-config: not set up on this device yet: run ar's installer again\n"
                  "and say yes to syncing agent configs (no device name in ~/.config/agent-config/machine)")
 
 

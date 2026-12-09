@@ -1,0 +1,57 @@
+# A new release whenever the program changes on main: checks, builds (release.sh) and publishes
+# ar.tar.gz, its checksum, and the one-line installer (install.sh) as the latest release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - atuin-ar
+      - agent-config
+      - install.sh
+      - get.sh
+      - release.sh
+      - ar.fish
+      - devices.example.json
+      - .github/workflows/release.yml
+  workflow_dispatch: # or by hand: Actions > Release > Run workflow
+
+permissions:
+  contents: write # to create the release and its tag
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: v0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check
+        run: |
+          python3 -m py_compile atuin-ar agent-config
+          for f in install.sh get.sh release.sh; do sh -n "$f"; done
+          sh test-agent-config.sh
+
+      - name: Build
+        run: ./release.sh "$TAG" dist
+
+      - name: Check the installer against the build
+        run: |
+          # Download, checksum and unpack only (AR_BASE_URL points at the build); the setup
+          # step needs fzf and Atuin, so it's expected to stop there without a terminal.
+          home=$(mktemp -d)
+          HOME="$home" AR_BASE_URL="file://$PWD/dist" sh dist/install.sh </dev/null || true
+          test -x "$home/.local/share/atuin-ar/atuin-ar"
+          test "$(cat "$home/.local/share/atuin-ar/VERSION")" = "$TAG"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/ar.tar.gz dist/ar.tar.gz.sha256 dist/install.sh \
+            --title "ar $TAG" --target "$GITHUB_SHA" --generate-notes --latest

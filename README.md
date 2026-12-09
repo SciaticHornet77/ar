@@ -14,7 +14,7 @@ Runs on **macOS** and **Linux**, and on **Windows through WSL** (Windows' built-
 - [fzf](https://github.com/junegunn/fzf) 0.75+
 - Python 3.9+ and `nc` with Unix socket support (`-U`)
 
-`install.sh` checks all of these and offers to install whatever is missing or too old. It asks
+The installer checks all of these and offers to install whatever is missing or too old. It asks
 before each one:
 
 | | macOS | Linux |
@@ -37,44 +37,36 @@ If Atuin is already set up, this step is skipped. Change Atuin's settings any ti
 
 ## Install
 
-Either way works over HTTPS, or over SSH if you've added an SSH key to GitHub.
-
-**With [uv](https://docs.astral.sh/uv/)** (macOS and Linux):
+macOS and Linux, one line:
 
 ```sh
-# HTTPS
-uv tool install git+https://github.com/SciaticHornet77/ar
-# or SSH
-uv tool install git+ssh://git@github.com/SciaticHornet77/ar.git
-
-atuin-ar --setup
+curl -fsSL https://github.com/SciaticHornet77/ar/releases/latest/download/install.sh | sh
 ```
 
-Update later with `uv tool upgrade atuin-ar`.
+It downloads the latest release, checks it against its published checksum, puts it in
+`~/.local/share/atuin-ar`, and runs the setup: the checks above, Atuin's setup, `ar` for fish,
+bash and zsh, and, if you say yes, agent-config (below). Every step that installs or changes
+something asks first. Run the same line again any time to update; your options, device names
+and Atuin data are kept. `~/.local/share/atuin-ar/VERSION` says which release you have, and
+[Releases](https://github.com/SciaticHornet77/ar/releases) lists them all. To install a
+particular one, use its own installer:
+`curl -fsSL https://github.com/SciaticHornet77/ar/releases/download/v0.1.N/install.sh | sh`.
 
-**From a git checkout:**
+Or from a git checkout, over HTTPS or SSH (SSH needs your SSH key added to GitHub):
 
 ```sh
-# HTTPS
-git clone https://github.com/SciaticHornet77/ar.git
-# or SSH
-git clone git@github.com:SciaticHornet77/ar.git
-
+git clone https://github.com/SciaticHornet77/ar.git     # or: git clone git@github.com:SciaticHornet77/ar.git
 cd ar && ./install.sh
 ```
 
-Update later with `git pull` in that folder (no need to run `./install.sh` again).
+A checkout updates with `git pull` (no need to run `./install.sh` again).
 
-To try it without installing anything: `uvx --from git+https://github.com/SciaticHornet77/ar atuin-ar`.
-
-`atuin-ar --setup` and `./install.sh` run the same setup: the checks above, Atuin's setup,
-`ar` for fish, bash and zsh, and, if you say yes, agent-config (below). Run either again any
-time. There's no program called `ar` on your PATH: that name belongs to the system's archive
-tool, which compilers use, so `ar` is a shell alias (bash, zsh) or function (fish) instead.
+There's no program called `ar` on your PATH: that name belongs to the system's archive tool,
+which compilers use, so `ar` is a shell alias (bash, zsh) or function (fish) instead.
 
 Windows: `ar` needs Unix sockets and a Unix shell, so it runs inside WSL. In PowerShell run
-`wsl --install` (once, then restart), open **Ubuntu** from the Start menu, and install there as
-above. Use `ar` from the Ubuntu tab in Windows Terminal.
+`wsl --install` (once, then restart), open **Ubuntu** from the Start menu, and run the one-line
+install there. Use `ar` from the Ubuntu tab in Windows Terminal.
 
 Then name your devices in
 `~/.config/atuin-ar/devices.json`. The key is the last 8 hex characters of each device's Atuin
@@ -186,3 +178,11 @@ changes that layout, it falls back to `atuin threads search`.
 ## License
 
 MIT
+
+## Releases
+
+Every change to the program on `main` publishes a new release automatically
+(`.github/workflows/release.yml`): it runs the checks, builds the release with `release.sh`
+(`ar.tar.gz`, its checksum, and the installer, made from `get.sh`), checks that the installer
+unpacks the build, and publishes it as the latest release. It can also be run by hand from the
+Actions tab.

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install the `ar` picker: from a git checkout, `./install.sh` links it into ~/.local/bin;
-# installed with `uv tool install`, run `atuin-ar --setup`. Then it sets up `ar` for
+# Install the `ar` picker from this folder (a git checkout, or a release the one-line installer
+# unpacked into ~/.local/share/atuin-ar): link it into ~/.local/bin and set up `ar` for
 # fish, bash and zsh. On macOS and Linux it offers to install anything missing (Python,
 # netcat, fzf, Atuin), asking first. On Windows, run it inside WSL. Safe to re-run.
 set -eu
@@ -97,30 +97,19 @@ else
     fi
 fi
 
-# The program: in a git checkout, linked into ~/.local/bin; installed as a package (uv tool install),
-# uv has put the commands on PATH already and `atuin-ar --setup` says where (AR_BIN).
-mkdir -p "$HOME/.config/atuin-ar"
-if [ -e "$here/atuin-ar" ]; then
-    mkdir -p "$HOME/.local/bin"
-    ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
-    ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]
-    bin="$HOME/.local/bin/atuin-ar"
-else
-    bin="${AR_BIN:?run this through: atuin-ar --setup}"
-fi
+mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin-ar"
+ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
+ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]
+bin="$HOME/.local/bin/atuin-ar"
 if [ ! -e "$HOME/.config/atuin-ar/devices.json" ]; then
     cp "$here/devices.example.json" "$HOME/.config/atuin-ar/devices.json"
     echo "Name your devices in ~/.config/atuin-ar/devices.json (see README)."
 fi
 
 # agent-config (optional): keep agent configs and skills the same on every device, through Atuin.
-if [ -e "$here/agent-config" ]; then
-    ln -sfn "$here/agent-config" "$HOME/.local/bin/agent-config"
-    ln -sfn "$here/agent-config" "$HOME/.local/bin/atuin-agent-config"  # atuin agent-config …
-    acbin="$HOME/.local/bin/agent-config"
-else
-    acbin="$(dirname "$bin")/agent-config"  # installed beside atuin-ar by the package
-fi
+ln -sfn "$here/agent-config" "$HOME/.local/bin/agent-config"
+ln -sfn "$here/agent-config" "$HOME/.local/bin/atuin-agent-config"  # atuin agent-config …
+acbin="$HOME/.local/bin/agent-config"
 ask_no() {  # ask "question" -> no unless answered y
     [ -t 0 ] || return 1
     printf '%s [y/N] ' "$1"; read -r a || return 1
@@ -175,13 +164,7 @@ fi
 # that name belongs to the system's archive tool, which compilers and make call.
 if [ -d "$HOME/.config/fish" ]; then
     mkdir -p "$HOME/.config/fish/functions"
-    fn="$HOME/.config/fish/functions/ar.fish"
-    if [ -e "$here/ar.fish" ]; then
-        ln -sfn "$here/ar.fish" "$fn"
-    else
-        rm -f "$fn"  # it may be a link into an old checkout: replace it, don't write through it
-        printf "function ar --description 'Pick and resume an Atuin thread'\n    '%s' \$argv\nend\n" "$bin" >"$fn"
-    fi
+    ln -sfn "$here/ar.fish" "$HOME/.config/fish/functions/ar.fish"
 fi
 line="alias ar='$bin'"
 for rc in .bashrc .zshrc; do
