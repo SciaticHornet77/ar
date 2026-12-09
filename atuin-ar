@@ -596,8 +596,19 @@ class Picker:
         self.refresh()
 
     def refresh(self):
-        listed = json.loads(subprocess.run([ATUIN, "threads", "list", "--style", "json"],
-                                           check=True, capture_output=True, text=True).stdout)
+        try:
+            r = subprocess.run([ATUIN, "threads", "list", "--style", "json"], capture_output=True, text=True)
+        except OSError as e:
+            r = subprocess.CompletedProcess([], 127, "", str(e))
+        if r.returncode != 0:
+            if getattr(self, "threads", None): return  # a later reload failed: keep the list on screen
+            err = "\n  ".join((r.stderr or "no error message").strip().splitlines()[-5:])
+            raise SystemExit(
+                f"ar: `{ATUIN} threads list` failed:\n  {err}\n\n"
+                "ar needs Atuin 18.25+ with its threads feature. Check that this works on its own:\n"
+                "  atuin threads list\n"
+                "If Atuin isn't set up yet, run `atuin setup --only --threads --daemon` (or `atuin login`).")
+        listed = json.loads(r.stdout or "[]")
         by_id = {t["atuin_id"]: t for t in listed}
         for t in listed:
             t["_title"] = title(t, by_id)
