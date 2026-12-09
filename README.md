@@ -9,22 +9,36 @@ pick up any session on any of your devices.
 
 ## Needs
 
+Runs on **macOS** and **Linux**, and on **Windows through WSL** (Windows' built-in Linux).
+
 - Atuin 18.25 or newer, with threads turned on (`[threads] enabled = true` in `~/.atuin/config.toml`)
   and syncing between your devices
 - [fzf](https://github.com/junegunn/fzf) 0.75+
-- Python 3.9+ and `nc` with Unix socket support (`-U`); both come with macOS
+- Python 3.9+ and `nc` with Unix socket support (`-U`)
 
-`install.sh` offers to install or upgrade fzf and Atuin if they're missing or too old (with
-Homebrew, or Atuin's official installer when Homebrew isn't there). It asks first.
+`install.sh` checks all of these and offers to install whatever is missing or too old. It asks
+before each one:
+
+| | macOS | Linux |
+|---|---|---|
+| Python, netcat | Come with macOS | apt, dnf, pacman, zypper or apk (uses `sudo`) |
+| fzf | Homebrew | Homebrew if present, else the official release into `~/.local/bin` (distro packages are often too old) |
+| Atuin | Homebrew | Homebrew if present, else Atuin's official installer |
 
 ## Install
+
+macOS and Linux:
 
 ```sh
 git clone https://github.com/SciaticHornet77/ar.git
 cd ar && ./install.sh
 ```
 
-This links `ar` into `~/.local/bin` and adds `ar` to fish and bash. Then name your devices in
+Windows: `ar` needs Unix sockets and a Unix shell, so it runs inside WSL. In PowerShell run
+`wsl --install` (once, then restart), open **Ubuntu** from the Start menu, and run the two
+commands above there. Use `ar` from the Ubuntu tab in Windows Terminal.
+
+This links `ar` into `~/.local/bin` and adds `ar` to fish, bash and zsh. Then name your devices in
 `~/.config/atuin-ar/devices.json`. The key is the last 8 hex characters of each device's Atuin
 host ID (shown as `@xxxxxxxx` until named):
 

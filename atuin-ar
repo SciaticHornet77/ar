@@ -18,7 +18,8 @@ ctrl-r refresh the thread list.
 import json, os, re, secrets, shlex, shutil, signal, socket, socketserver, sqlite3, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timedelta
 
-ATUIN = os.path.expanduser("~/.local/bin/atuin")
+ATUIN = shutil.which("atuin") or next((p for p in map(os.path.expanduser, (
+    "~/.local/bin/atuin", "~/.atuin/bin/atuin", "~/.cargo/bin/atuin")) if os.access(p, os.X_OK)), "atuin")
 ME = os.path.realpath(__file__)
 def _devices():
     """Device names live outside the repo, in ~/.config/atuin-ar/devices.json:
