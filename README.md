@@ -25,8 +25,17 @@ before each one:
 | fzf | Homebrew | Homebrew if present, else the official release into `~/.local/bin` (distro packages are often too old) |
 | Atuin | Homebrew | Homebrew if present, else Atuin's official installer |
 
-It also checks that Atuin's daemon is running with session capture on (`ar` needs both), and
-offers to turn them on with `atuin setup --only --threads --daemon`.
+Then it sets up Atuin itself, if it isn't ready for `ar` yet (`ar` needs session capture on and
+Atuin's daemon running). You choose:
+
+1. **Atuin's full setup** (`atuin setup`): what to capture, which agents to hook into, search
+   keys, and where to sync (Atuin's cloud, off, or your own server). Best on a new install.
+2. **Only what `ar` needs** (`atuin setup --only --threads --daemon`), leaving the rest of your
+   Atuin settings alone. Best if you already use Atuin.
+3. **Skip** for now. `ar` then tells you what to run when you open it.
+
+If Atuin is already set up, this step is skipped. Change Atuin's settings any time with
+`atuin setup`.
 
 ## Install
 

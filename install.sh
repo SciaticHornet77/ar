@@ -68,11 +68,31 @@ ensure() {  # ensure TOOL MAJOR MINOR "how to install it by hand"
 ensure fzf 0 75 "Install a recent release: https://github.com/junegunn/fzf/releases"
 ensure atuin 18 25 "Install it: https://docs.atuin.sh/guide/installation/"
 
-# Atuin's sessions (threads) need its daemon running and thread capture on.
-if ! err=$(atuin threads list --style json 2>&1 >/dev/null) || echo "$err" | grep -qi 'capture is off'; then
+# Atuin's own setup. ar lists sessions (threads), which need thread capture on and Atuin's daemon running.
+atuin_ready() {  # sets $err to what Atuin said
+    err=$(atuin threads list --style json 2>&1 >/dev/null) && ! echo "$err" | grep -qi 'capture is off'
+}
+if atuin_ready; then
+    echo "Atuin is ready for ar. (Change Atuin's settings any time with: atuin setup)"
+else
     echo "$err" | sed 's/^/  atuin: /'
-    if ask "Turn on Atuin's session capture and daemon (atuin setup --only --threads --daemon)?"; then
-        atuin setup --only --threads --daemon
+    echo "Atuin needs setting up before ar can list your sessions:"
+    echo "  1) Atuin's full setup (atuin setup): what to capture, your agents, search keys and sync."
+    echo "     Best on a new install."
+    echo "  2) Only what ar needs: session capture and the daemon (atuin setup --only --threads --daemon)."
+    echo "  3) Skip for now."
+    pick=3
+    if [ -t 0 ]; then printf 'Choose 1, 2 or 3 [1]: '; read -r pick || pick=3; fi
+    case "${pick:-1}" in
+        1) atuin setup || true;;
+        2) atuin setup --only --threads --daemon || true;;
+        *) pick=3;;
+    esac
+    if [ "$pick" != 3 ] && ! atuin_ready; then  # e.g. capture was turned off in the full setup
+        echo "$err" | sed 's/^/  atuin: /'
+        if ask "ar needs session capture and Atuin's daemon. Turn them on (atuin setup --only --threads --daemon)?"; then
+            atuin setup --only --threads --daemon || true
+        fi
     fi
 fi
 
@@ -108,4 +128,9 @@ case ":$PATH:" in
     *) echo "Note: add ~/.local/bin to your PATH for 'atuin ar' (the ar command works without it).";;
 esac
 
-"$HOME/.local/bin/atuin-ar" --print >/dev/null && echo "ar installed; open a new shell and run: ar"
+if out=$("$HOME/.local/bin/atuin-ar" --print 2>&1 >/dev/null); then
+    echo "ar installed; open a new shell and run: ar"
+else
+    echo "ar is installed, but it can't list your sessions yet:"
+    echo "$out" | sed 's/^/  /'
+fi
