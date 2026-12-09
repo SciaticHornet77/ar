@@ -603,6 +603,9 @@ class Picker:
         if r.returncode != 0:
             if getattr(self, "threads", None): return  # a later reload failed: keep the list on screen
             err = "\n  ".join((r.stderr or "no error message").strip().splitlines()[-5:])
+            if "daemon" in err.lower():
+                raise SystemExit(f"ar: Atuin's daemon isn't running:\n  {err}\n\n"
+                                 "Turn it on, and keep it on, with:\n  atuin setup --only --threads --daemon")
             raise SystemExit(
                 f"ar: `{ATUIN} threads list` failed:\n  {err}\n\n"
                 "ar needs Atuin 18.25+ with its threads feature. Check that this works on its own:\n"

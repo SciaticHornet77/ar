@@ -68,6 +68,14 @@ ensure() {  # ensure TOOL MAJOR MINOR "how to install it by hand"
 ensure fzf 0 75 "Install a recent release: https://github.com/junegunn/fzf/releases"
 ensure atuin 18 25 "Install it: https://docs.atuin.sh/guide/installation/"
 
+# Atuin's sessions (threads) need its daemon running and thread capture on.
+if ! err=$(atuin threads list --style json 2>&1 >/dev/null) || echo "$err" | grep -qi 'capture is off'; then
+    echo "$err" | sed 's/^/  atuin: /'
+    if ask "Turn on Atuin's session capture and daemon (atuin setup --only --threads --daemon)?"; then
+        atuin setup --only --threads --daemon
+    fi
+fi
+
 mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin-ar"
 ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
 ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]

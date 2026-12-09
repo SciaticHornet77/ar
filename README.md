@@ -25,6 +25,9 @@ before each one:
 | fzf | Homebrew | Homebrew if present, else the official release into `~/.local/bin` (distro packages are often too old) |
 | Atuin | Homebrew | Homebrew if present, else Atuin's official installer |
 
+It also checks that Atuin's daemon is running with session capture on (`ar` needs both), and
+offers to turn them on with `atuin setup --only --threads --daemon`.
+
 ## Install
 
 macOS and Linux:
