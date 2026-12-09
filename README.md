@@ -199,7 +199,8 @@ changes that layout, it falls back to `atuin threads search`.
 
 ## License
 
-MIT
+Apache License 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Releases up to v0.1.1 were
+published under the MIT License.
 
 ## Releases
 

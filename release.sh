@@ -9,7 +9,7 @@ set -eu
 tag=$1; out=$2
 here=$(cd "$(dirname "$0")" && pwd)
 rm -rf "$out"; mkdir -p "$out/stage/ar"
-for f in atuin-ar agent-config install.sh ar.fish devices.example.json LICENSE README.md; do
+for f in atuin-ar agent-config install.sh ar.fish devices.example.json LICENSE NOTICE README.md; do
     cp -p "$here/$f" "$out/stage/ar/"
 done
 echo "$tag" >"$out/stage/ar/VERSION"
