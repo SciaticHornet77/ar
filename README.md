@@ -11,7 +11,11 @@ pick up any session on any of your devices.
 
 - Atuin 18.25 or newer, with threads turned on (`[threads] enabled = true` in `~/.atuin/config.toml`)
   and syncing between your devices
-- Python 3.9+, [fzf](https://github.com/junegunn/fzf) 0.75+, and `nc` with Unix socket support (`-U`)
+- [fzf](https://github.com/junegunn/fzf) 0.75+
+- Python 3.9+ and `nc` with Unix socket support (`-U`); both come with macOS
+
+`install.sh` offers to install or upgrade fzf and Atuin if they're missing or too old (with
+Homebrew, or Atuin's official installer when Homebrew isn't there). It asks first.
 
 ## Install
 
