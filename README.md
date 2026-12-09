@@ -37,19 +37,35 @@ If Atuin is already set up, this step is skipped. Change Atuin's settings any ti
 
 ## Install
 
-With [uv](https://docs.astral.sh/uv/) (macOS and Linux):
+Either way works over HTTPS, or over SSH if you've added an SSH key to GitHub.
+
+**With [uv](https://docs.astral.sh/uv/)** (macOS and Linux):
 
 ```sh
+# HTTPS
 uv tool install git+https://github.com/SciaticHornet77/ar
+# or SSH
+uv tool install git+ssh://git@github.com/SciaticHornet77/ar.git
+
 atuin-ar --setup
 ```
 
-`uv tool upgrade atuin-ar` updates it later. Or from a git checkout:
+Update later with `uv tool upgrade atuin-ar`.
+
+**From a git checkout:**
 
 ```sh
+# HTTPS
 git clone https://github.com/SciaticHornet77/ar.git
+# or SSH
+git clone git@github.com:SciaticHornet77/ar.git
+
 cd ar && ./install.sh
 ```
+
+Update later with `git pull` in that folder (no need to run `./install.sh` again).
+
+To try it without installing anything: `uvx --from git+https://github.com/SciaticHornet77/ar atuin-ar`.
 
 `atuin-ar --setup` and `./install.sh` run the same setup: the checks above, Atuin's setup,
 `ar` for fish, bash and zsh, and, if you say yes, agent-config (below). Run either again any
