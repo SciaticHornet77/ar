@@ -1,8 +1,4 @@
 #!/bin/sh
-# Install the `ar` picker from this folder (a git checkout, or a release the one-line installer
-# unpacked into ~/.local/share/atuin-ar): link it into ~/.local/bin and set up `ar` for
-# fish, bash and zsh. On macOS and Linux it offers to install anything missing (Python,
-# netcat, fzf, Atuin), asking first. On Windows, run it inside WSL. Safe to re-run.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -13,7 +9,7 @@ case "$(uname -s)" in
         exit 1;;
 esac
 
-ask() {  # ask "question" -> yes unless answered n; no terminal or end of input means no
+ask_yes() {
     [ -t 0 ] || return 1
     printf '%s [Y/n] ' "$1"; read -r a || return 1
     case "$a" in [nN]*) return 1;; esac
@@ -29,16 +25,15 @@ if [ "$(uname -s)" = Linux ]; then
     elif command -v apk >/dev/null; then pm="sudo apk add"; ncpkg=netcat-openbsd
     fi
 fi
-need_pkg() {  # need_pkg "check command" PACKAGE "what is wrong"
+need_pkg() {
     sh -c "$1" >/dev/null 2>&1 && return 0
-    if [ -n "$pm" ] && ask "$3. Install it with: $pm $2 ?"; then $pm "$2"; fi
+    if [ -n "$pm" ] && ask_yes "$3. Install it with: $pm $2 ?"; then $pm "$2"; fi
     sh -c "$1" >/dev/null 2>&1 || { echo "$3. Install ${2:-it}, then re-run." >&2; exit 1; }
 }
 need_pkg "command -v python3" "$pypkg" "Python 3 is not installed"
 need_pkg "nc -h 2>&1 | grep -q -- -U" "$ncpkg" "netcat with Unix socket support (nc -U) is missing"
 
-# fzf and Atuin: install or upgrade them if missing or too old, after asking.
-version_ok() {  # version_ok "<text containing X.Y>" MAJOR MINOR
+version_ok() {
     echo "$1" | awk -v M="$2" -v m="$3" 'match($0, /[0-9]+\.[0-9]+/) {
         split(substr($0, RSTART, RLENGTH), v, "."); ok = v[1] > M || (v[1] == M && v[2] >= m) }
         END { exit !ok }'
@@ -52,15 +47,15 @@ fzf_release() {  # the latest fzf binary from GitHub, for this OS and CPU (distr
         tar -xzf - -C "$HOME/.local/bin" fzf
     PATH="$HOME/.local/bin:$PATH"
 }
-ensure() {  # ensure TOOL MAJOR MINOR "how to install it by hand"
+ensure() {
     command -v "$1" >/dev/null && version_ok "$("$1" --version 2>/dev/null)" "$2" "$3" && return 0
     if command -v "$1" >/dev/null; then why="is older than $2.$3"; else why="is not installed"; fi
-    if command -v brew >/dev/null && ask "$1 $why. Install it with Homebrew?"; then
+    if command -v brew >/dev/null && ask_yes "$1 $why. Install it with Homebrew?"; then
         if brew list "$1" >/dev/null 2>&1; then brew upgrade "$1"; else brew install "$1"; fi
-    elif [ "$1" = atuin ] && ask "atuin $why. Install it with Atuin's official installer (setup.atuin.sh)?"; then
+    elif [ "$1" = atuin ] && ask_yes "atuin $why. Install it with Atuin's official installer (setup.atuin.sh)?"; then
         curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh
         PATH="$HOME/.atuin/bin:$PATH"
-    elif [ "$1" = fzf ] && ask "fzf $why. Download the official release into ~/.local/bin?"; then
+    elif [ "$1" = fzf ] && ask_yes "fzf $why. Download the official release into ~/.local/bin?"; then
         fzf_release
     fi
     command -v "$1" >/dev/null && version_ok "$("$1" --version 2>/dev/null)" "$2" "$3" ||
@@ -69,11 +64,11 @@ ensure() {  # ensure TOOL MAJOR MINOR "how to install it by hand"
 ensure fzf 0 75 "Install a recent release: https://github.com/junegunn/fzf/releases"
 ensure atuin 18 25 "Install it: https://docs.atuin.sh/guide/installation/"
 
-# Atuin's own setup. ar lists sessions (threads), which need thread capture on and Atuin's daemon running.
-atuin_ready() {  # sets $err to what Atuin said
-    err=$(atuin threads list --style json 2>&1 >/dev/null) && ! echo "$err" | grep -qi 'capture is off'
+atuin_ready() {
+    said=$(atuin threads list --style json 2>&1 >/dev/null) && ! echo "$said" | grep -qi 'capture is off'
+    status=$?; echo "$said"; return $status
 }
-if atuin_ready; then
+if err=$(atuin_ready); then
     echo "Atuin is ready for ar. (Change Atuin's settings any time with: atuin setup)"
 else
     echo "$err" | sed 's/^/  atuin: /'
@@ -89,9 +84,9 @@ else
         2) atuin setup --only --threads --daemon || true;;
         *) pick=3;;
     esac
-    if [ "$pick" != 3 ] && ! atuin_ready; then  # e.g. capture was turned off in the full setup
+    if [ "$pick" != 3 ] && ! err=$(atuin_ready); then
         echo "$err" | sed 's/^/  atuin: /'
-        if ask "ar needs session capture and Atuin's daemon. Turn them on (atuin setup --only --threads --daemon)?"; then
+        if ask_yes "ar needs session capture and Atuin's daemon. Turn them on (atuin setup --only --threads --daemon)?"; then
             atuin setup --only --threads --daemon || true
         fi
     fi
@@ -99,18 +94,17 @@ fi
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin-ar"
 ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ar"
-ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"  # atuin ai-sessions [sync]
+ln -sfn "$here/atuin-ar" "$HOME/.local/bin/atuin-ai-sessions"
 bin="$HOME/.local/bin/atuin-ar"
 if [ ! -e "$HOME/.config/atuin-ar/devices.json" ]; then
     cp "$here/devices.example.json" "$HOME/.config/atuin-ar/devices.json"
     echo "Name your devices in ~/.config/atuin-ar/devices.json (see README)."
 fi
 
-# agent-config (optional): keep agent configs and skills the same on every device, through Atuin.
 ln -sfn "$here/agent-config" "$HOME/.local/bin/agent-config"
-ln -sfn "$here/agent-config" "$HOME/.local/bin/atuin-agent-config"  # atuin agent-config …
+ln -sfn "$here/agent-config" "$HOME/.local/bin/atuin-agent-config"
 acbin="$HOME/.local/bin/agent-config"
-ask_no() {  # ask "question" -> no unless answered y
+ask_no() {
     [ -t 0 ] || return 1
     printf '%s [y/N] ' "$1"; read -r a || return 1
     case "$a" in [yY]*) return 0;; esac; return 1
@@ -127,7 +121,7 @@ if [ ! -s "$acdir/machine" ] && [ -x "$acbin" ] && [ -t 0 ]; then
         echo "$name" > "$acdir/machine"
     fi
 fi
-if [ -s "$acdir/machine" ] && [ -x "$acbin" ]; then  # (re)write the 15-minute timer for this install
+if [ -s "$acdir/machine" ] && [ -x "$acbin" ]; then
     P="$(dirname "$acbin"):$(dirname "$(command -v atuin)"):$(dirname "$(command -v fzf)"):/usr/local/bin:/usr/bin:/bin"
     LOG="$HOME/.local/state/agent-config/sync.log"; mkdir -p "$(dirname "$LOG")"
     if [ "$(uname -s)" = Darwin ]; then
@@ -160,8 +154,7 @@ EOF
     echo "agent-config syncs every 15 minutes as '$(cat "$acdir/machine")'. Browse it in ar > Configs & skills."
 fi
 
-# The `ar` command: a fish function, and an alias for bash and zsh. Not a program named `ar`:
-# that name belongs to the system's archive tool, which compilers and make call.
+# `ar` is also the system's archive tool, which compilers and make call, so ours is an alias or function.
 if [ -d "$HOME/.config/fish" ]; then
     mkdir -p "$HOME/.config/fish/functions"
     ln -sfn "$here/ar.fish" "$HOME/.config/fish/functions/ar.fish"
@@ -169,7 +162,7 @@ fi
 line="alias ar='$bin'"
 for rc in .bashrc .zshrc; do
     f="$HOME/$rc"
-    if [ ! -f "$f" ]; then  # create .zshrc only when zsh is the login shell
+    if [ ! -f "$f" ]; then
         [ "$rc" = .zshrc ] && [ "${SHELL##*/}" = zsh ] || continue
     fi
     if grep -q '^alias ar=' "$f" 2>/dev/null; then

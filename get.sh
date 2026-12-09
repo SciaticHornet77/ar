@@ -1,15 +1,7 @@
 #!/bin/sh
-# Install or update ar from a GitHub release. Published with each release as its `install.sh`:
-#
-#   curl -fsSL https://github.com/SciaticHornet77/ar/releases/latest/download/install.sh | sh
-#
-# Downloads that release's files, checks them against their checksum, unpacks them into
-# ~/.local/share/atuin-ar (replacing an earlier version) and runs their setup (install.sh), which
-# asks before installing or changing anything. Your options, device names and Atuin data are
-# kept: they live elsewhere.
 set -eu
 repo=SciaticHornet77/ar
-version="${AR_VERSION:-__VERSION__}"  # filled in with the release's tag when it's published
+version="${AR_VERSION:-__VERSION__}"
 base="${AR_BASE_URL:-https://github.com/$repo/releases/download/$version}"
 dest="${AR_HOME:-$HOME/.local/share/atuin-ar}"
 
@@ -46,7 +38,9 @@ rm -rf "$dest.old"
 echo "ar $version is in $dest"
 
 # The setup asks questions: answers come from the terminal, not from this script's pipe.
-if (: </dev/tty) 2>/dev/null; then
+if [ -n "${AR_NO_SETUP:-}" ]; then
+    exit 0
+elif (: </dev/tty) 2>/dev/null; then
     sh "$dest/install.sh" </dev/tty
 else
     sh "$dest/install.sh" </dev/null

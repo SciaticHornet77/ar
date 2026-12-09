@@ -1,5 +1,3 @@
-# A new release whenever the program changes on main: checks, builds (release.sh) and publishes
-# ar.tar.gz, its checksum, and the one-line installer (install.sh) as the latest release.
 name: Release
 
 on:
@@ -14,10 +12,10 @@ on:
       - ar.fish
       - devices.example.json
       - .github/workflows/release.yml
-  workflow_dispatch: # or by hand: Actions > Release > Run workflow
+  workflow_dispatch:
 
 permissions:
-  contents: write # to create the release and its tag
+  contents: write
 
 concurrency:
   group: release
@@ -42,10 +40,8 @@ jobs:
 
       - name: Check the installer against the build
         run: |
-          # Download, checksum and unpack only (AR_BASE_URL points at the build); the setup
-          # step needs fzf and Atuin, so it's expected to stop there without a terminal.
           home=$(mktemp -d)
-          HOME="$home" AR_BASE_URL="file://$PWD/dist" sh dist/install.sh </dev/null || true
+          HOME="$home" AR_BASE_URL="file://$PWD/dist" AR_NO_SETUP=1 sh dist/install.sh
           test -x "$home/.local/share/atuin-ar/atuin-ar"
           test "$(cat "$home/.local/share/atuin-ar/VERSION")" = "$TAG"
 

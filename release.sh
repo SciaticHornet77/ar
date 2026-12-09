@@ -1,9 +1,4 @@
 #!/bin/sh
-# Build a release's files:  ./release.sh TAG OUTDIR
-#   OUTDIR/ar.tar.gz          the program (atuin-ar, agent-config, their setup), in a folder `ar/`
-#   OUTDIR/ar.tar.gz.sha256   its checksum, which the installer checks
-#   OUTDIR/install.sh         the one-line installer (get.sh), set to this release
-# Run by .github/workflows/release.yml; also fine to run locally to try a build.
 set -eu
 [ $# -eq 2 ] || { echo "usage: $0 TAG OUTDIR" >&2; exit 2; }
 tag=$1; out=$2

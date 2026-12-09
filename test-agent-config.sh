@@ -1,5 +1,4 @@
 #!/bin/sh
-# Two fake devices sharing a fake Atuin key-value store. Touches nothing real.
 set -eu
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 TOOL="$(cd "$(dirname "$0")" && pwd)/agent-config"
@@ -43,26 +42,22 @@ check "$(j "$T/srv/.pi/agent/settings.json" 'd["subagents"]["agentOverrides"]["a
 [ ! -e "$T/srv/.pi/agent/extensions/device-footer.ts" ] || { echo "FAIL: own file copied"; exit 1; }
 ls "$T/kv" | grep -q 'mac%2Fpi%2Fextensions%2Fdevice-footer.ts' || { echo "FAIL: own file not backed up"; exit 1; }
 
-# Edit on the server flows to mac; delete flows too
 echo "edited on srv" > "$T/srv/.claude/CLAUDE.md"; rm "$T/srv/.claude/skills/s1/extra.md"
 dev srv sync; dev mac sync
 check "$(cat "$T/mac/.claude/CLAUDE.md")" "edited on srv" "edit flows"
 [ ! -e "$T/mac/.claude/skills/s1/extra.md" ] || { echo "FAIL: delete did not flow"; exit 1; }
 check "$(cat "$T/mac/.local/state/agent-config/prev/claude/skills/s1/extra.md")" "srv only skill" "deleted file kept in prev"
 
-# Settings edited in the app on mac, per-device key untouched on the server
 echo '{"effortLevel":"max","hooks":{"Stop":"mac-hook.sh"}}' > "$T/mac/.claude/settings.json"
 dev mac sync; dev srv sync
 check "$(j "$T/srv/.claude/settings.json" 'd["effortLevel"]')" "max" "setting change flows"
 check "$(j "$T/srv/.claude/settings.json" 'd["hooks"]["Stop"]')" "srv-hook.sh" "hooks still per device"
 
-# Both edit the same file: conflict, nothing overwritten, then resolve
 echo "mac v2" > "$T/mac/.claude/CLAUDE.md"; echo "srv v2" > "$T/srv/.claude/CLAUDE.md"
 dev mac sync; HOME="$T/srv" python3 "$TOOL" sync >/dev/null && { echo "FAIL: conflict not reported"; exit 1; } || true
 check "$(cat "$T/srv/.claude/CLAUDE.md")" "srv v2" "conflict leaves file alone"
 dev srv resolve claude/CLAUDE.md theirs
 check "$(cat "$T/srv/.claude/CLAUDE.md")" "mac v2" "resolve theirs"
-# A new skill and a new folder type, created later on one device, appear on the other
 mkdir -p "$T/srv/.claude/skills/new-skill" "$T/srv/.codex/prompts" "$T/srv/.codex/skills/.system"
 echo "fresh" > "$T/srv/.claude/skills/new-skill/SKILL.md"
 echo "prompt" > "$T/srv/.codex/prompts/p.md"

@@ -11,18 +11,13 @@ import base64, fcntl, json, os, re, shlex, shutil, subprocess, sys, tarfile, tim
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/agent-config")
 STATE = os.path.join(HOME, ".local/state/agent-config")
-BASE = os.path.join(STATE, "base")          # last synced value of each key, for three-way comparison
-PREV = os.path.join(STATE, "prev")          # the file as it was before sync last overwrote or deleted it
+BASE = os.path.join(STATE, "base")
+PREV = os.path.join(STATE, "prev")
 CONFLICTS = os.path.join(STATE, "conflicts.json")
 NS = "agent-config"
 MAX = 2 * 1024 * 1024
 ATUIN = shutil.which("atuin") or os.path.join(HOME, ".local/bin/atuin")
 
-# label: where it lives, how it is shared.
-#   dir:   every file inside is synced (new skills are picked up automatically)
-#   local: settings keys that stay per device; the rest of the file is shared
-#   own:   this device's own copy, backed up under "<device>/<label>" but never sent to other devices
-#   own_files: files inside a shared folder that are per device
 ENTRIES = [
     {"label": "claude/CLAUDE.md", "path": "~/.claude/CLAUDE.md"},
     {"label": "claude/agents", "path": "~/.claude/agents", "dir": True},
@@ -49,7 +44,6 @@ ENTRIES = [
     {"label": "codex/skills", "path": "~/.codex/skills", "dir": True},
     {"label": "agents/skills", "path": "~/.agents/skills", "dir": True},
     {"label": "atuin-ar/devices.json", "path": "~/.config/atuin-ar/devices.json"},
-    # Per device: backed up, not shared.
     {"label": "claude/settings.json", "path": "~/.claude/settings.json", "own": True},
     {"label": "pi/settings.json", "path": "~/.pi/agent/settings.json", "own": True},
     {"label": "codex/config.toml", "path": "~/.codex/config.toml", "own": True},
@@ -62,8 +56,6 @@ ENTRIES = [
     {"label": "fish/config.fish", "path": "~/.config/fish/config.fish", "own": True},
     {"label": "rex", "path": "~/.config/rex", "dir": True, "own": True},
 ]
-# Files inside shared folders that differ per device (an extension written for this machine, say):
-# their names, one per line, in ~/.config/agent-config/own-files. Backed up, never sent.
 try:
     OWN_FILES = {ln.strip() for ln in open(os.path.join(CONF, "own-files")) if ln.strip() and not ln.startswith("#")}
 except OSError:
@@ -84,8 +76,6 @@ def machine():
         sys.exit("agent-config: not set up on this device yet: run ar's installer again\n"
                  "and say yes to syncing agent configs (no device name in ~/.config/agent-config/machine)")
 
-
-# ---------- settings files: shared part and per-device part ----------
 
 def flat(d, p=()):
     out = {}
@@ -124,8 +114,6 @@ def merged_json(live_text, shared_text, patterns):
     return json.dumps(unflat(f), indent=2, ensure_ascii=False) + "\n"
 
 
-# ---------- values: file content plus the executable bit ----------
-
 def pack(data, x):
     return json.dumps({"x": int(x), "d": base64.b64encode(data).decode()}, sort_keys=True)
 
@@ -134,8 +122,6 @@ def unpack(v):
     o = json.loads(v)
     return base64.b64decode(o["d"]), bool(o["x"])
 
-
-# ---------- what is here, and where each key lives ----------
 
 def walk(root, skip):
     for d, dirs, files in os.walk(root, followlinks=True):
@@ -146,7 +132,6 @@ def walk(root, skip):
 
 
 def local_items(me):
-    """key -> (value, live path, entry) for everything present on this device."""
     items = {}
     for e in ENTRIES:
         path = os.path.expanduser(e["path"])
@@ -170,7 +155,6 @@ def local_items(me):
 
 
 def where(key):
-    """Live path and entry for a shared key that exists only on another device so far."""
     for e in ENTRIES:
         if e.get("own"):
             continue
@@ -184,8 +168,6 @@ def where(key):
     return None, None
 
 
-# ---------- Atuin ----------
-
 def atuin(*args, data=None):
     r = subprocess.run([ATUIN, *args], input=data, capture_output=True, text=True)
     if r.returncode:
@@ -196,12 +178,10 @@ def atuin(*args, data=None):
 def remote_items():
     keys = [k for k in atuin("kv", "list", "-n", NS).splitlines() if k]
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(8) as pool:  # one atuin call per key: run them side by side
+    with ThreadPoolExecutor(8) as pool:
         values = pool.map(lambda k: atuin("kv", "get", "-n", NS, k).rstrip("\n"), keys)
     return dict(zip(keys, values))
 
-
-# ---------- state ----------
 
 def base_path(key):
     return os.path.join(BASE, key)
@@ -263,8 +243,6 @@ def first_run_backup(me):
     return out
 
 
-# ---------- sync ----------
-
 def plan(me, first):
     local, remote = local_items(me), remote_items()
     steps = []
@@ -274,12 +252,12 @@ def plan(me, first):
         B = read_base(key)
         own = key.startswith(me + "/")
         if key.split("/")[0] not in SHARED_ROOTS and not own:
-            action = "other"                           # another device's own copy
+            action = "other"
         elif L == R:
             action = "same" if B == L else "base"
         elif own:
             action = "push"
-        elif B == L or (first and R is not None):      # unchanged here (or first sync: what is already there wins)
+        elif B == L or (first and R is not None):
             action = "pull"
         elif B == R:
             action = "push"
@@ -349,12 +327,9 @@ def resolve(key, side):
     me = machine()
     L = local_items(me).get(key, (None,))[0]
     R = remote_items().get(key)
-    # Setting the base to the side being dropped makes the next sync treat the other side as the change.
     set_base(key, R if side == "mine" else L)
     return run(False)
 
-
-# ---------- browsing ----------
 
 GROUPS = {"claude": "Claude Code", "pi": "Pi", "codex": "Codex", "agents": "Shared skills (Codex, Pi)", "atuin-ar": "ar"}
 C = {"g": "\033[32m", "y": "\033[33m", "c": "\033[36m", "r": "\033[31m", "d": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
@@ -375,7 +350,6 @@ def status_of(action, key, L, R, me):
 
 
 def tree_order(parts):
-    """Folders before files at each level, then by name."""
     return [(0, p.lower()) for p in parts[:-1]] + [(1, parts[-1].lower())]
 
 
@@ -442,13 +416,11 @@ VIEW_KEYS = {"edit": "enter", "sync": "ctrl-s", "refresh": "ctrl-r", "back": "es
 
 
 def view(keys=None):
-    """keys: action -> fzf key (ar passes the user's shortcuts). The back key exits with 0, Ctrl+C with 130."""
     k = dict(VIEW_KEYS, **(keys or {}))
     fzf = shutil.which("fzf")
     if not fzf:
         sys.exit("agent-config: fzf is needed to browse (agent-config status works without it)")
     me = "%s %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)))
-    # The frame opens at once (styled like ar) and the rows load inside it, with fzf's spinner.
     p = subprocess.run([fzf, "--ansi", "--border=rounded", "--border-label= Configs & skills ",
                     "--highlight-line", "--bind", "start:reload(%s rows)" % me, "--delimiter=\t", "--with-nth=1", "--layout=reverse", "--no-sort",
                     "--tiebreak=index", "--preview", me + " show {2}", "--preview-window=right,55%,wrap",

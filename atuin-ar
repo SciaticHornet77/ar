@@ -1,6 +1,5 @@
 #!/usr/bin/python3 -IS
 """ar: a richer picker for Atuin threads, resumed through `atuin resume <id>`
-(so sync catch-up and [threads.resume] model overrides still apply).
 
   atuin-ar                         Home: AI sessions, Configs & skills, Options
   atuin-ar [query]                 straight to AI sessions with this search
@@ -8,23 +7,14 @@
   atuin ai-sessions [query]        straight to AI sessions
   atuin ai-sessions sync           sync threads (atuin sync)
   atuin-ar --print [--q QUERY]     print the rows without fzf (for checking)
-
-While the picker is open, this process stays resident and serves fzf over a private
-Unix socket: each keystroke is one `nc` round trip to data already in memory, not a
-fresh Python start. Matching passages are looked up in the background and pushed into
-fzf when ready. Keys: ctrl-s sort, ctrl-f filter, ctrl-t options, ctrl-x reset,
-ctrl-r refresh the thread list.
 """
 import json, os, re, secrets, shlex, shutil, signal, socket, socketserver, sqlite3, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timedelta
 
 ATUIN = shutil.which("atuin") or next((p for p in map(os.path.expanduser, (
     "~/.local/bin/atuin", "~/.atuin/bin/atuin", "~/.cargo/bin/atuin")) if os.access(p, os.X_OK)), "atuin")
-# How fzf's key bindings run this program again (the pop-up menus): through this same Python.
-ME = " ".join(shlex.quote(a) for a in (sys.executable or "python3", "-IS", os.path.realpath(__file__)))
+MENU_COMMAND = " ".join(shlex.quote(a) for a in (sys.executable or "python3", "-IS", os.path.realpath(__file__)))
 def _devices():
-    """Device names live outside the repo, in ~/.config/atuin-ar/devices.json:
-    {"<last 8 hex of an Atuin host ID>": ["Name", <ANSI colour, e.g. 36>]}."""
     try:
         with open(os.path.expanduser("~/.config/atuin-ar/devices.json")) as f:
             return {k: tuple(v) for k, v in json.load(f).items()}
@@ -33,12 +23,12 @@ def _devices():
 DEVICES = _devices()
 AGENTS = {"claude-code": "Claude", "pi": "Pi", "codex": "Codex", "opencode": "opencode", "copilot": "Copilot",
           "grok": "Grok", "hermes": "Hermes", "kiro": "Kiro", "omp": "omp", "vibe": "Vibe"}
-BINARY = {"claude-code": "claude"}  # agents whose command isn't their harness name
+BINARY = {"claude-code": "claude"}
 TEMPLATE_KEY = {"claude-code": "claude"}  # their key in Atuin's [threads.resume]
 JUNK_TITLE = re.compile(r"^\[?the conversation before this is too long")
 LIVE = timedelta(minutes=3)
 
-SORTS = {  # menu label -> (key, newest/biggest first)
+SORTS = {
     "Last active": (lambda t: t["updated_at"], True),
     "Started": (lambda t: t["started_at"], True),
     "Most messages": (lambda t: t.get("message_count", 0), True),
@@ -51,13 +41,10 @@ AGES = {"Today": 1, "Last 7 days": 7, "Last 30 days": 30}
 DEFAULT = {"sort": "Last active", "devices": [], "agents": [], "age": None,
            "live": False, "tiny": False, "place": None}
 
-# --- options (ctrl-t), kept in ~/.config/atuin-ar/options.json ---------------------------
 OPTIONS_FILE = os.path.expanduser("~/.config/atuin-ar/options.json")
 OPTION_DEFAULTS = {"showhidden": False, "start": "hub", "clock": "24", "times": "both", "datestyle": "short", "timefmt": "%b %-d, %H:%M", "agent": "same", "sync": True, "remember": False, "reply": True, "preview": False}
 
-# --- Home: ar's sections. A new section is one row here and one branch in main() ----------
 AGENT_CONFIG = shutil.which("agent-config") or os.path.expanduser("~/.local/bin/agent-config")
-# Configs & skills only shows once agent-config is installed and set up on this device (it has a name).
 HAS_CONFIGS = os.access(AGENT_CONFIG, os.X_OK) and os.path.isfile(os.path.expanduser("~/.config/agent-config/machine"))
 SECTIONS = [("sessions", "AI sessions", "Resume, fork and search your agent threads"),
             ("configs", "Configs & skills", "Settings and skills synced between your devices"),
@@ -66,8 +53,8 @@ SECTIONS = [s for s in SECTIONS if s[0] != "configs" or HAS_CONFIGS]
 START_CHOICES = {"hub": "Home", "sessions": "AI sessions", "configs": "Configs & skills"}
 if not HAS_CONFIGS: del START_CHOICES["configs"]
 
-# --- shortcuts: every one can be changed in Options > Shortcuts ---------------------------
-KEY_ACTIONS = [  # id, where, what it does, default key
+KeyAction = __import__("collections").namedtuple("KeyAction", "action screen what default")
+KEY_ACTIONS = [KeyAction(*a) for a in [
     ("hub.open", "Home", "Open the section", "enter"),
     ("hub.quit", "Home", "Quit ar", "q"),
     ("back", "Sessions, Configs", "Back to Home", "esc"),
@@ -86,30 +73,32 @@ KEY_ACTIONS = [  # id, where, what it does, default key
     ("configs.edit", "Configs & skills", "Edit the file", "enter"),
     ("configs.sync", "Configs & skills", "Sync now", "ctrl-s"),
     ("configs.refresh", "Configs & skills", "Refresh", "ctrl-r"),
-]
-KEY_DEFAULTS = {a: k for a, _, _, k in KEY_ACTIONS}
-KEY_WHAT = {a: w for a, _, w, _ in KEY_ACTIONS}
+]]
+KEY_DEFAULTS = {k.action: k.default for k in KEY_ACTIONS}
+KEY_WHAT = {k.action: k.what for k in KEY_ACTIONS}
 
 def keys(opts):
-    return dict(KEY_DEFAULTS, **opts.get("keys", {}))
+    saved = opts.get("keys", {})
+    return {a: saved.get(a, k) for a, k in KEY_DEFAULTS.items()}
 
 def screens_of(action):
     return {"sessions", "configs"} if action == "back" else {action.split(".")[0]}
 
+MENU_OPENERS = ("sessions.sort", "sessions.filter", "sessions.options")
+KEYS_MENUS_USE = ("enter", "esc", "tab")
+
 def key_choices(action):
-    """Keys an action can take. Screens with a search box can't use plain letters (they type);
-    Home has none. Ctrl+C always quits; Ctrl+I/J/M are tab and enter in a terminal. Ctrl+H works where
+    """Ctrl+I/J/M are tab and enter in a terminal. Ctrl+H works where
     Backspace sends DEL (0x7f, as on macOS and most modern terminals)."""
     ks = ["enter", "esc", "tab", "shift-tab", "alt-enter"] + ["ctrl-" + c for c in "abdefghklnopqrstuvwxyz"] \
         + ["alt-" + c for c in "abcdefghijklmnopqrstuvwxyz"] + ["f%d" % i for i in range(1, 13)]
     if action.startswith("hub."):
         ks += list("abcdefghijklmnopqrstuvwxyz") + ["space"]
-    if action in ("sessions.sort", "sessions.filter", "sessions.options"):
-        ks = [k for k in ks if k not in ("enter", "esc", "tab")]  # they also switch between the menus
+    if action in MENU_OPENERS:
+        ks = [k for k in ks if k not in KEYS_MENUS_USE]
     return ks
 
-def assign_key(opts, action, key):
-    """Give action this key; an action on the same screen that had it takes action's old key."""
+def assign_key_swapping(opts, action, key):
     cur = keys(opts)
     new = dict(cur)
     for b, k in cur.items():
@@ -118,8 +107,6 @@ def assign_key(opts, action, key):
     new[action] = key
     opts["keys"] = {a: k for a, k in new.items() if KEY_DEFAULTS[a] != k}
 
-# Hidden threads: one key per thread in Atuin's key-value store (namespace "ar"), so hiding syncs
-# to every device and two devices hiding different threads never overwrite each other.
 def load_hidden():
     r = subprocess.run([ATUIN, "kv", "list", "-n", "ar"], capture_output=True, stdin=subprocess.DEVNULL, text=True)
     return {k[7:] for k in r.stdout.split() if k.startswith("hidden/")}
@@ -131,8 +118,7 @@ def set_hidden(tid, hide):
         subprocess.run([ATUIN, "kv", "delete", "-n", "ar", "hidden/" + tid], capture_output=True, stdin=subprocess.DEVNULL)
     threading.Thread(target=lambda: subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL), daemon=True).start()
 
-def unbound(k, screen):
-    """fzf's own enter and esc (accept, abort) would leave ar: turn them off where no action on this screen uses them."""
+def ignore_unused_enter_esc(k, screen):
     used = {v for a, v in k.items() if screen in screens_of(a)}
     return [x for n in ("enter", "esc") if n not in used for x in ("--bind", n + ":ignore")]
 
@@ -154,8 +140,7 @@ def installed_agents():
     return [h for h in AGENTS if shutil.which(BINARY.get(h, h))]
 
 def atuin_model(harness):
-    """The --model in Atuin's [threads.resume] template for this agent, if any.
-    shortcut: a line regex, not a TOML parser (Python 3.9 has none); fine for one-line templates."""
+    # shortcut: a line regex, not a TOML parser (Python 3.9 has none); fine for one-line templates.
     try:
         with open(os.path.expanduser("~/.atuin/config.toml")) as f:
             text = f.read()
@@ -165,7 +150,6 @@ def atuin_model(harness):
     m = re.search(r"^\s*" + re.escape(key) + r"\s*=\s*[\"'].*?--model[= ]+([^\s\"']+)", text, re.M)
     return m.group(1) if m else None
 
-# Models offered per agent: the provider's current models plus any seen in that agent's threads.
 # shortcut: Claude Code has no command that lists models, so Anthropic's are listed here; update with new releases.
 ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 PI_CACHE = os.path.expanduser("~/.cache/atuin-ar/pi-models.txt")
@@ -181,41 +165,37 @@ def codex_models():
         return []
 
 def pi_models():
-    """provider/model names from `pi --list-models` (cached: the command takes seconds)."""
     return list(pi_catalog())
 
 def pi_catalog():
-    """{provider/model: supports thinking} from the cache ('provider/model yes|no' lines)."""
     try:
         with open(PI_CACHE) as f:
             return {ln.split()[0]: ln.split()[1:2] != ["no"] for ln in f if ln.strip()}
     except OSError:
         return {}
 
-PI_MAX_AGE = 24 * 3600  # Pi's catalog changes rarely; re-list it at most once a day
+PI_MAX_AGE = 24 * 3600
 
 def refresh_pi_models():
-    """Re-read Pi's model list into the cache, in the background while the picker is open."""
     try:
         with open(PI_CACHE) as f:
-            old_format = len(f.readline().split()) < 2  # written before the thinking column was kept
+            old_format = len(f.readline().split()) < 2
         if not old_format and time.time() - os.path.getmtime(PI_CACHE) < PI_MAX_AGE: return
     except OSError:
-        pass  # no cache yet
+        pass
     if not shutil.which("pi"): return
     try:
         out = subprocess.run(["pi", "--list-models"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return
-    rows = [ln.split() for ln in out.splitlines()[1:] if len(ln.split()) >= 5]  # provider model context max-out thinking
+    rows = [ln.split() for ln in out.splitlines()[1:] if len(ln.split()) >= 5]  # provider model context max-out thinking …
     if not rows: return
     os.makedirs(os.path.dirname(PI_CACHE), exist_ok=True)
     with open(PI_CACHE + ".tmp", "w") as f:
-        f.write("\n".join(f"{r[0]}/{r[1]} {r[4]}" for r in rows) + "\n")
+        f.write("\n".join(f"{provider}/{model} {thinking}" for provider, model, _, _, thinking, *_ in rows) + "\n")
     os.replace(PI_CACHE + ".tmp", PI_CACHE)
 
 def provider_models(harness, seen):
-    """The models of the providers this agent's threads have used (all of them if none yet)."""
     if harness == "claude-code": return ANTHROPIC_MODELS
     if harness == "codex": return codex_models()
     if harness == "pi":
@@ -224,7 +204,6 @@ def provider_models(harness, seen):
         return [x for x in listed if not used or x.split("/")[0] in used]
     return []
 
-# Shown under the options menu for the highlighted row.
 DESCRIPTIONS = {
     "group:resume": "What happens when you resume a thread: which agent opens it, the model and effort "
                     "each agent starts with, and whether Atuin catches the thread up from sync first.",
@@ -305,8 +284,6 @@ MENU_FOOTERS = {"options": "enter change or open › · esc done", "opt:resume":
                 "filter": "enter toggle · esc done"}
 
 def describe(key, width, kind="options", picker=None):
-    """The highlighted option's description, wrapped to the menu's width, above the key hints.
-    Padded to the longest description so the footer, and so the list, never changes size."""
     import textwrap
     def wrapped(k):
         if kind == "sort": return textwrap.wrap(SORT_HELP.get(k, ""), width)
@@ -325,8 +302,7 @@ def describe(key, width, kind="options", picker=None):
     lines = wrapped(key.strip())
     return "\n".join(lines + [""] * (tallest - len(lines))) + "\n\n" + MENU_FOOTERS[kind] + "\n" + menu_hint(picker.opts if picker else load_options())
 
-# --- effort ------------------------------------------------------------------------------
-GENERIC_EFFORT = ["low", "medium", "high", "xhigh", "max"]  # Claude's --effort, and a fallback
+CLAUDE_EFFORT = ["low", "medium", "high", "xhigh", "max"]
 PI_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 def codex_model_info(slug):
@@ -339,13 +315,12 @@ def codex_model_info(slug):
     return {}
 
 def effort_levels(harness, model):
-    """["default", ...levels this model takes]; model is a menu value (atuin/default/name)."""
     real = atuin_model(harness) if model == "atuin" else None if model == "default" else model
-    if harness == "claude-code": return ["default"] + GENERIC_EFFORT
+    if harness == "claude-code": return ["default"] + CLAUDE_EFFORT
     if harness == "codex":
         levels = [x.get("effort") if isinstance(x, dict) else x
                   for x in codex_model_info(real).get("supported_reasoning_levels", [])] if real else []
-        return ["default"] + ([x for x in levels if x] or GENERIC_EFFORT)
+        return ["default"] + ([x for x in levels if x] or CLAUDE_EFFORT)
     if harness == "pi":
         thinks = pi_catalog().get(real if real and "/" in real else "", True)
         return ["default"] + (PI_THINKING if thinks else [])
@@ -359,7 +334,6 @@ def effort_label(harness, model, level):
     return "default"
 
 def effort_args(harness, level):
-    """Command-line words that set the effort for this agent."""
     flag = {"claude-code": " --effort ", "codex": " -c model_reasoning_effort=", "pi": " --thinking "}.get(harness)
     return flag + shlex.quote(level) if flag and level != "default" else ""
 
@@ -370,8 +344,6 @@ def model_label(harness, value):
 
 def c(text, code): return f"\033[{code}m{text}\033[0m"
 def dim(text): return c(text, "2")
-
-# --- formatting -------------------------------------------------------------------------
 
 def here_id():
     db = os.path.expanduser("~/.atuin/data/meta.db")
@@ -387,7 +359,7 @@ def when(ts):
     ts = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), ts)
     return datetime.fromisoformat(ts).astimezone()
 
-CLOCK = {"24": True, "lower": False}  # set from the "clock" option when the picker loads it or it changes
+CLOCK = {"24": True, "lower": False}
 CLOCKS = {"24": "24-hour (17:26)", "12": "12-hour (5:26 PM)", "12l": "12-hour, lowercase (5:26 pm)"}
 
 def set_clock(value):
@@ -415,7 +387,6 @@ DATE_STYLES = {"short": ("short", "Nov 20 · yest 9:30 PM"), "relative": ("relat
                "full": ("full", "Nov 20 2026, 3:43 PM"), "custom": ("custom", "your own format")}
 
 def session_times(started, updated, now, opts):
-    """A row's times, labelled, in the user's chosen style ("created Nov 20 · used now")."""
     custom = opts.get("timefmt") or OPTION_DEFAULTS["timefmt"]
     fmt = {"relative": rel_time, "full": full_time,
            "custom": lambda t, now: fmt_time(t, custom)}.get(opts.get("datestyle"), short_time)
@@ -464,42 +435,37 @@ def first_line(text, width=110):
     return ""
 
 def title(t, by_id):
-    for raw in (t.get("title"), first_line(t.get("preview"), 90)):  # Pi has no title: use its first prompt
+    for raw in (t.get("title"), first_line(t.get("preview"), 90)):
         raw = (raw or "").strip()
         if raw and not JUNK_TITLE.match(raw): return raw
     parent = by_id.get(t.get("parent_atuin_id") or "")
     if parent: return title(parent, by_id) + " (continued)"
     return folder(t) + " (untitled)"
 
-# --- search -----------------------------------------------------------------------------
-# Mirrors native `atuin resume`: words match whole conversations through Atuin's own
-# full-text index (read-only), the last word also matches as a prefix, "quoted phrases"
-# match in order, and agent:/a:, m:, b: narrow results (plus dev: for the device).
-# Each word may also match the row's own details (device, model, folder, title).
-
 FILTER_KEYS = {"agent": "agent", "a": "agent", "m": "model", "model": "model",
                "b": "branch", "branch": "branch", "dev": "device", "d": "device", "device": "device"}
 AGENT_ALIASES = {"claude": "claude-code", "cc": "claude-code", "cx": "codex", "oc": "opencode"}
 
+Term = __import__("collections").namedtuple("Term", "text phrase prefix")
+MIN_WORD = 2  # shorter words aren't searched on their own
+
 def parse(query):
-    """-> (terms, filters). Terms are [text, is_phrase, is_prefix]."""
     terms, filters = [], []
     for m in re.finditer(r'"([^"]*)"?|(\S+)', query):
         if m.group(1) is not None:
-            if m.group(1).strip(): terms.append([m.group(1).strip(), True, False])
+            if m.group(1).strip(): terms.append(Term(m.group(1).strip(), True, False))
             continue
         tok = m.group(2)
         if tok.startswith("\\"):
-            if tok[1:]: terms.append([tok[1:], False, False])
+            if tok[1:]: terms.append(Term(tok[1:], False, False))
             continue
         key, sep, value = tok.partition(":")
         if sep and key.lower() in FILTER_KEYS:
             if value: filters.append((FILTER_KEYS[key.lower()], value.lower()))
-            continue  # a bare "agent:" while typing
-        terms.append([tok, False, False])
-    # Like native: the last word also matches as a prefix once it has 2+ characters.
-    if terms and not terms[-1][1] and query.rstrip() == query and len(terms[-1][0]) >= 2:
-        terms[-1][2] = True
+            continue
+        terms.append(Term(tok, False, False))
+    if terms and not terms[-1].phrase and query.rstrip() == query and len(terms[-1].text) >= MIN_WORD:
+        terms[-1] = terms[-1]._replace(prefix=True)
     return terms, filters
 
 def passes(t, filters):
@@ -518,7 +484,7 @@ def fts(text, prefix):
     words = re.findall(r"\w+", text)
     if not words: return {}
     expr = '"' + " ".join(words) + '"' + ("*" if prefix else "")
-    if not hasattr(_db, "conn"):  # one read-only connection per serving thread
+    if not hasattr(_db, "conn"):
         _db.conn = sqlite3.connect("file:" + os.path.expanduser("~/.atuin/data/threads.db") + "?mode=ro", uri=True)
     db = _db.conn
     hits = dict(db.execute("select rowid, rank from messages_fts where messages_fts match ?", (expr,)).fetchall())
@@ -541,28 +507,29 @@ def cli_search(text):
     except (ValueError, KeyError, TypeError):
         return {}
 
+def whole_words(terms):
+    return " ".join(f'"{x.text}"' if x.phrase else x.text for x in terms
+                    if not x.prefix and (x.phrase or len(x.text) >= MIN_WORD))
+
 def passage_query(terms):
-    """The whole-word query used to find passages (None when there is nothing to look up)."""
-    whole = " ".join(f'"{x}"' if ph else x for x, ph, pre in terms if not pre and (ph or len(x) >= 2))
-    return whole or (terms[-1][0] if terms and len(terms[-1][0]) >= 2 else None)
+    return whole_words(terms) or (terms[-1].text if terms and len(terms[-1].text) >= MIN_WORD else None)
 
 def lookup_passages(terms):
-    whole = " ".join(f'"{x}"' if ph else x for x, ph, pre in terms if not pre and (ph or len(x) >= 2))
+    whole = whole_words(terms)
     found = {k: p for k, (_, p) in cli_search(whole).items()} if whole else {}
-    if not found and terms[-1][2]:  # the partial last word may already be whole
-        found = {k: p for k, (_, p) in cli_search(" ".join(x for x, _, _ in terms)).items()}
+    if not found and terms[-1].prefix:
+        found = {k: p for k, (_, p) in cli_search(" ".join(x.text for x in terms)).items()}
     return found
 
 def match(threads_, terms):
-    """-> (matching ids or None for no text, relevance by id)."""
     if not terms: return None, {}
     rank, ids = {}, None
     for text, phrase, prefix in terms:
         hits = {}
-        if phrase or len(text) >= 2:  # one letter matches row details only, as native
+        if phrase or len(text) >= MIN_WORD:
             try:
                 hits = fts(text, prefix)
-            except sqlite3.Error:  # index layout changed in a new Atuin: fall back to its CLI
+            except sqlite3.Error:
                 hits = {k: v for k, (v, _) in cli_search(f'"{text}"' if phrase else text).items()}
         low = text.lower()
         for t in threads_:
@@ -577,14 +544,12 @@ def highlight(text, terms):
         text = re.sub("(" + re.escape(word) + ")", "\0\\1\1", text, flags=re.I)
     return text.replace("\0", "\033[1;33m").replace("\1", "\033[22;39m")
 
-# --- the picker's data, held in memory while fzf runs ------------------------------------
-
 class Picker:
     def __init__(self, push=None):
         self.lock = threading.Lock()
         self.opts = load_options()
         set_clock(self.opts["clock"])
-        self.side = {}  # model menu -> which side has the keys: "left" (models) or "right" (effort)
+        self.side = {}
         self.state = json.loads(json.dumps(DEFAULT))
         if self.opts["remember"] and isinstance(self.opts.get("state"), dict):
             self.state.update(self.opts["state"])
@@ -594,8 +559,11 @@ class Picker:
         self.repo = r.stdout.strip() if r.returncode == 0 else None
         self.pi_refresh = threading.Thread(target=refresh_pi_models, daemon=True)
         if push: self.pi_refresh.start()
-        self.push = push            # sends an action to fzf; None when printing
-        self.passages = {}          # passage query -> {atuin_id: passage}
+        self.push = push
+        self.printing = push is None
+        self.loaded = False
+        self.syncing = False
+        self.passages = {}
         self.pending = set()
         self.show_hidden = self.opts["showhidden"]
         self.refresh()
@@ -606,7 +574,7 @@ class Picker:
         except OSError as e:
             r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode != 0:
-            if getattr(self, "threads", None): return  # a later reload failed: keep the list on screen
+            if self.loaded: return
             err = "\n  ".join((r.stderr or "no error message").strip().splitlines()[-5:])
             if "daemon" in err.lower():
                 raise SystemExit(f"ar: Atuin's daemon isn't running:\n  {err}\n\n"
@@ -629,6 +597,7 @@ class Picker:
         hidden = load_hidden()
         with self.lock:
             self.by_id, self.threads = by_id, [t for t in listed if t.get("parent_kind") != "subagent"]
+            self.loaded = True
             self.hidden = hidden
             self.passages.clear()
 
@@ -661,7 +630,7 @@ class Picker:
         ids, rank = match(picked, terms)
         if ids is not None:
             picked = [t for t in picked if t["atuin_id"] in ids]
-        if ids is not None and s["sort"] == "Last active":  # typing: most relevant first, as native
+        if ids is not None and s["sort"] == "Last active":
             ordered = sorted(picked, key=lambda t: (rank.get(t["atuin_id"], 0.0), -t["_updated"].timestamp()))
         else:
             key, reverse = SORTS.get(s["sort"], SORTS["Last active"])
@@ -670,18 +639,16 @@ class Picker:
         return [self.render(t, terms, passages, now) for t in ordered]
 
     def in_place(self, t):
-        """The "This folder" / "This repo" filters, from where ar was started."""
         place, cwd = self.state.get("place"), (t.get("cwd") or "").rstrip("/")
         if place == "folder": return cwd == self.cwd.rstrip("/")
         if place == "repo": return bool(self.repo) and (cwd == self.repo or cwd.startswith(self.repo + "/"))
         return True
 
     def passages_for(self, terms):
-        """Cached passages; otherwise look them up in the background and push a redraw."""
         key = passage_query(terms) if terms else None
         if key is None: return {}
         if key in self.passages: return self.passages[key]
-        if self.push is None:  # printing: just wait for them
+        if self.printing:
             self.passages[key] = lookup_passages(terms); return self.passages[key]
         if key not in self.pending:
             self.pending.add(key)
@@ -709,12 +676,11 @@ class Picker:
         passage = first_line(passages.get(t["atuin_id"]), 100)
         reply = first_line(t.get("last_reply"))
         if passage and not any(x.lower() in t["_visible"] for x, _, _ in terms):
-            lines.append("  " + c("match: ", "2;33") + dim(highlight(passage, terms)))  # found only inside
+            lines.append("  " + c("match: ", "2;33") + dim(highlight(passage, terms)))
         elif reply and self.opts["reply"]:
             lines.append("  " + dim("“" + highlight(reply, terms) + "”"))
         return t["atuin_id"] + "\t" + "\n".join(lines)
 
-    # menus: rows are 'key<TAB>label'
     def items(self, kind):
         s = self.state
         if kind == "options" or kind.startswith("opt:"): return self.option_rows(kind)
@@ -727,7 +693,7 @@ class Picker:
             owner = {v: b for b, v in k.items() if b != a and screens_of(b) & screens_of(a)}
             return [f"{x}\t" + ("● " if x == k[a] else "  ") + x
                     + (f"   (swaps with {KEY_WHAT[owner[x]]})" if x in owner else "") for x in key_choices(a)]
-        if kind.startswith("model:"):  # one agent's model list
+        if kind.startswith("model:"):
             cur, h = self.opts.get(kind, "atuin"), kind[6:]
             efforts = self.opts.get("effort:" + h, {})
             return [f"{m}\t" + ("● " if m == cur else "  ") + model_label(h, m)
@@ -749,7 +715,6 @@ class Picker:
                    row("clear", False, "Clear all filters")])
 
     def option_rows(self, kind="options"):
-        """Options, grouped: the top menu, and one submenu per group (kind "opt:<group>")."""
         o = self.opts
         def row(key, text): return f"{key}\t  {text}"
         def onoff(v): return "on" if v else "off"
@@ -777,11 +742,11 @@ class Picker:
                 row("group:list", "Thread list  ›"),
                 row("keys", "Shortcuts  ›"),
                 row("defaults", "Restore defaults"),
-                row("uninstall", "Uninstall ar…")]  # always the last row
+                row("uninstall", "Uninstall ar…")]
 
     def model_choices(self, harness):
         if harness == "pi" and not os.path.exists(PI_CACHE) and self.pi_refresh.is_alive():
-            self.pi_refresh.join(30)  # first run ever: wait for Pi's list once, then it's cached
+            self.pi_refresh.join(30)
         seen = {t["model"] for t in self.by_id.values() if t["harness"] == harness and t.get("model")}
         listed = provider_models(harness, seen)
         bare = {x.split("/", 1)[-1] for x in listed}  # Pi lists provider/model; threads store the model
@@ -795,9 +760,6 @@ class Picker:
         return e if e in effort_levels(h, m) else "default"
 
     def nav(self, kind, keyname, m):
-        """Keys in a model menu. Left side: up/down move between models, enter picks the model
-        and moves to its effort levels, right moves there without picking. Right side:
-        up/down choose the effort, enter or left go back to the models."""
         h, side = kind[6:], self.side.get(kind, "left")
         redraw = "refresh-preview+reload-sync(" + shell_ask(f"items\\t{kind}") + ")"
         if side == "left":
@@ -845,7 +807,7 @@ class Picker:
             if key.strip() == "keys-defaults": self.opts.pop("keys", None)
             return save_options(self.opts)
         if kind.startswith("key:"):
-            assign_key(self.opts, kind[4:], key.strip()); return save_options(self.opts)
+            assign_key_swapping(self.opts, kind[4:], key.strip()); return save_options(self.opts)
         if kind.startswith("model:"):
             self.opts[kind] = key.strip(); return save_options(self.opts)
         s = self.state
@@ -866,14 +828,13 @@ class Picker:
             s.update(devices=[], agents=[], age=None, live=False, tiny=False, place=None)
 
     def handle(self, line):
-        """One request from a key binding: 'command<TAB>args...'."""
         cmd, *args = line.rstrip("\n").split("\t")
         if cmd == "hub": return hub_rows(self)
         if cmd == "rows": return "\0".join(self.rows(args[0] if args else "")) + "\0"
         if cmd == "header": return self.header(args[0] if args else "")
         if cmd == "items": return "\n".join(self.items(args[0]))
         if cmd == "pick": self.pick(args[0], args[1]); return "\n".join(self.items(args[0]))
-        if cmd == "enter":  # a model row or Shortcuts opens its own list, others change in place
+        if cmd == "enter":
             kind, row = args[0], args[1].strip()
             if row.startswith(("model:", "group:")) or row in ("keys", "fmt", "uninstall") or (kind == "keys" and row != "keys-defaults"):
                 return "accept"
@@ -882,16 +843,16 @@ class Picker:
             self.pick(args[0], args[1])
             return "reload-sync(" + shell_ask("items\\t" + args[0]) + ")"
         if cmd == "describe": return describe(args[1], args[-1], args[0], self)
-        if cmd == "uninstalled":  # after a pop-up menu: close ar if it was just uninstalled
+        if cmd == "uninstalled":
             m = uninstall_marker()
             return "abort" if m and os.path.exists(m) else ""
-        if cmd == "effort":  # the model menu's right-hand panel
+        if cmd == "effort":
             h, m = args[0][6:], args[1].strip()
             cur, on = self.effort_of(h, m), self.side.get(args[0]) == "right"
             return "\n".join((("\033[7m▌● " if on else "● ") if lv == cur else "  ") + effort_label(h, m, lv)
                              + ("\033[0m" if lv == cur and on else "") for lv in effort_levels(h, m))
         if cmd == "side": self.side[args[0]] = "left"; return ""
-        if cmd == "copy":  # Ctrl+Y: the command Enter would run, without running it
+        if cmd == "copy":
             p = plan(self, args[0].strip(), interactive=False)
             agent, model, effort, a, name = p
             if "--in" in a:  # printing would already convert the thread, so copy Atuin's command
@@ -902,7 +863,7 @@ class Picker:
             copy_text(text)
             return "change-header:Copied: " + text.replace("\n", " ")
         if cmd == "nav": return self.nav(args[0], args[1], args[2].strip())
-        if cmd == "hide":  # toggle the highlighted thread
+        if cmd == "hide":
             tid = args[0].strip() if args else ""
             if tid in self.by_id:
                 hide = tid not in self.hidden
@@ -912,7 +873,7 @@ class Picker:
         if cmd == "showhidden": self.show_hidden = not self.show_hidden; return ""
         if cmd == "footer": return sessions_footer(self)
         if cmd == "fmtpreview": return fmt_header(args[0] if args else "")
-        if cmd == "fmtadd":  # tab in the format editor: a preset replaces the format, a code is appended
+        if cmd == "fmtadd":
             q, code = (args + ["", ""])[:2]
             return code[1:] if code.startswith("=") else q + code[1:]
         if cmd == "fmtset":
@@ -922,17 +883,13 @@ class Picker:
         if cmd == "refresh": self.refresh(); return ""
         return ""
 
-# --- talking to the resident picker ------------------------------------------------------
-
 def ask(line):
-    """Send one request to the resident picker (used by the pop-up menus)."""
     with socket.socket(socket.AF_UNIX) as s:
         s.connect(os.environ["AR_SOCK"])
         s.sendall((line + "\n").encode())
         return b"".join(iter(lambda: s.recv(65536), b"")).decode()
 
 def shell_ask(fmt, *args):
-    """A shell snippet for fzf bindings: printf the request into the socket with nc."""
     return f"printf '{fmt}\\n' {' '.join(args)} | nc -U \"$AR_SOCK\""
 
 def menu_keys(opts):
@@ -944,9 +901,6 @@ def menu_hint(opts):
     return f'{k["sessions.sort"]} sort · {k["sessions.filter"]} filter · {k["sessions.options"]} options'
 
 def popup(kind):
-    """Pop-up menus run by fzf key bindings (a separate process talking to the picker).
-    Each menu's shortcut also works inside the others: it closes this menu and opens
-    that one; a menu's own shortcut closes it."""
     while kind:
         kind = one_menu(kind)
 
@@ -974,7 +928,6 @@ def fmt_header(f):
         return "not a valid format"
 
 def format_editor():
-    """Type the Custom date style's format, with a live preview; tab inserts the highlighted code."""
     now = datetime.now().astimezone()
     rows = [f"={f}\t{f:<24}{fmt_time(now, f):<28}preset" for f in FMT_PRESETS] \
         + [f"+{c}\t{c:<24}{fmt_time(now, c):<28}{what}" for c, what in FMT_CODES]
@@ -993,8 +946,11 @@ def format_editor():
         ask("fmtset\t" + p.stdout.split("\n")[0])
     return "opt:list"
 
+EFFORT_PANEL = 22  # width of the model menu's effort panel
+CURSOR, BORDERS = 2, 8
+MENU_CHROME = 5  # rows besides items and footer: prompt, two rules, border
+
 def one_menu(kind):
-    """Show one menu; return the menu to switch to, or None to go back to the list."""
     if kind == "fmt":
         return format_editor()
     if kind == "uninstall":
@@ -1016,68 +972,62 @@ def one_menu(kind):
     back = "back to shortcuts" if keyed else "back to resuming" if model else "back to options" if kind == "keys" else "done"
     footer = f"enter {verb} · esc {back}" + ("   type to search keys" if keyed else "") + "\n" + hint
     extra = []
-    if model:  # split: models on the left, the highlighted model's effort levels on the right
+    if model:
         footer = MODEL_FOOTER + hint
-        ask("side\t" + kind)  # start on the models
+        ask("side\t" + kind)
         def nav(k): return f"{k}:transform(" + shell_ask(f"nav\\t{kind}\\t{k}\\t%s", "{1}") + ")"
         enter = None
         extra = ["--preview", shell_ask(f"effort\\t{kind}\\t%s", "{1}"),
-                 "--preview-window=right,22,border-left", "--preview-label= Effort ", "--ansi"]
+                 f"--preview-window=right,{EFFORT_PANEL},border-left", "--preview-label= Effort ", "--ansi"]
         for k in ("up", "down", "left", "right", "enter"): extra += ["--bind", nav(k)]
         extra += ["--bind", "tab:" + nav("right").split(":", 1)[1]]
-        # Only as wide as the models need, so the effort panel sits right beside them.
-        longest = max(len(ln.split("\t", 1)[-1]) for ln in items.splitlines()) + 9  # room for " · xhigh" once set
-        need = max([longest] + [len(x) for x in footer.split("\n")]) + 2 + 22 + 8  # cursor, panel, borders
+        longest = max(len(ln.split("\t", 1)[-1]) for ln in items.splitlines()) + len(" · xhigh") + 1
+        need = max([longest] + [len(x) for x in footer.split("\n")]) + CURSOR + EFFORT_PANEL + BORDERS
         extra += ["--margin", f"0,{max(0, term_size()[0] - need)},0,0"]
     if kind in MENU_FOOTERS:
-        # Every row stays on screen: the menu is exactly as tall as its rows plus the
-        # (fixed-height) description footer, so nothing scrolls as the description changes.
         cols, rows = term_size()
-        width = cols - 2  # inside the border, like $FZF_COLUMNS
+        width = cols - 2
         footer = ask(f"describe\t{kind}\t{items.split(chr(9), 1)[0]}\t{width}")
-        height = items.count("\n") + 1 + footer.count("\n") + 1 + 5  # + prompt, 2 rules, border
+        height = items.count("\n") + 1 + footer.count("\n") + 1 + MENU_CHROME
         extra = ["--height=" + str(min(height, rows)), "--no-scrollbar",
                  "--bind", "focus:transform-footer(" + shell_ask(f"describe\\t{kind}\\t%s\\t{width}", "{1}") + ")"]
     p = subprocess.run(common + [
         f"--border-label= {label} ", "--delimiter=\t", "--with-nth=2..", "--id-nth=1", "--track",
         "--accept-nth=1"] + (["--bind", "enter:" + enter] if enter else []) + extra + ["--footer=" + footer],
         input=items, stdout=subprocess.PIPE, text=True)
-    if keyed: return "keys"  # a key was picked (enter) or not (esc): back to the list of shortcuts
-    if p.returncode != 0:  # esc: choices are already saved; go up one level
+    if keyed: return "keys"
+    if p.returncode != 0:
         return "opt:resume" if model else "options" if kind == "keys" or kind.startswith("opt:") else None
     key, _, picked = p.stdout.partition("\n")
     picked = picked.strip()
-    if not key and (picked.startswith("model:") or picked in ("keys", "fmt", "uninstall")): return picked  # open that list
+    if not key and (picked.startswith("model:") or picked in ("keys", "fmt", "uninstall")): return picked
     if not key and picked.startswith("group:"): return "opt:" + picked[6:]
     if not key and kind == "keys": return "key:" + picked
     nxt = switch.get(key)
     return None if nxt == kind else nxt
 
-# --- Uninstall: from Options (its last row) or `atuin-ar --uninstall` ----------------------------
-# Removes only what ar's installer set up that points at this copy of ar, so another install
-# (a different checkout, say) is left alone. Atuin, sessions, agents' own configs and fzf are
-# never touched; settings and synced data go only when chosen, after a summary and confirmation.
 HERE = os.path.dirname(os.path.realpath(__file__))
 ALIAS_LINE = re.compile(r"^alias ar='[^']*atuin-ar'\s*$")
 
 def uninstall_marker():
-    """A file in this run's private folder saying ar was just uninstalled, so the list closes."""
     sock = os.environ.get("AR_SOCK")
     return os.path.join(os.path.dirname(sock), "uninstalled") if sock else None
 
 def points_here(path):
     return os.path.realpath(path).startswith(HERE + os.sep)
 
+Part = __import__("collections").namedtuple("Part", "what kind path")
+Data = __import__("collections").namedtuple("Data", "id what where synced")
+
 def program_parts():
-    """[(what, how, path)] the installer set up for this copy of ar."""
     home, parts = os.path.expanduser("~"), []
     for n in ("atuin-ar", "atuin-ai-sessions", "agent-config", "atuin-agent-config"):
         p = os.path.join(home, ".local/bin", n)
         if os.path.islink(p) and points_here(p):
-            parts.append((f"the {n} command (~/.local/bin/{n})", "file", p))
+            parts.append(Part(f"the {n} command (~/.local/bin/{n})", "file", p))
     fish = os.path.join(home, ".config/fish/functions/ar.fish")
     if os.path.islink(fish) and points_here(fish):
-        parts.append(("the ar function for fish", "file", fish))
+        parts.append(Part("the ar function for fish", "file", fish))
     for rc in (".bashrc", ".zshrc"):
         p = os.path.join(home, rc)
         try:
@@ -1085,7 +1035,7 @@ def program_parts():
         except OSError:
             continue
         if any(ALIAS_LINE.match(ln) and points_here(ln.split("'")[1]) for ln in lines):
-            parts.append((f"the ar alias in ~/{rc}", "alias", p))
+            parts.append(Part(f"the ar alias in ~/{rc}", "alias", p))
     plist = os.path.join(home, "Library/LaunchAgents/local.agent-config.plist")
     if os.path.exists(plist):
         import plistlib
@@ -1094,40 +1044,38 @@ def program_parts():
         except Exception:
             prog = ""
         if prog and points_here(prog):
-            parts.append(("agent-config's 15-minute sync (launchd)", "launchd", plist))
+            parts.append(Part("agent-config's 15-minute sync (launchd)", "launchd", plist))
     unit = os.path.join(home, ".config/systemd/user/agent-config.service")
     try:
         prog = re.search(r"^ExecStart=(\S+)", open(unit).read(), re.M).group(1)
     except (OSError, AttributeError):
         prog = ""
     if prog and points_here(prog):
-        parts.append(("agent-config's 15-minute sync (systemd)", "systemd", unit))
+        parts.append(Part("agent-config's 15-minute sync (systemd)", "systemd", unit))
     if HERE == os.path.realpath(os.path.join(home, ".local/share/atuin-ar")):
-        parts.append(("the program files (~/.local/share/atuin-ar)", "dir", HERE))
+        parts.append(Part("the program files (~/.local/share/atuin-ar)", "dir", HERE))
     return parts
 
 def kv_keys(ns):
     r = subprocess.run([ATUIN, "kv", "list", "-n", ns], capture_output=True, stdin=subprocess.DEVNULL, text=True)
-    return [k for k in r.stdout.splitlines() if k.strip()] if r.returncode == 0 else []  # names may have spaces
+    return [k for k in r.stdout.splitlines() if k.strip()] if r.returncode == 0 else []
 
 def data_parts():
-    """[(id, what, path or namespace, synced)] of the settings and data that exist here."""
     home, out = os.path.expanduser("~"), []
     for i, what, rel in (("ar", "ar's options and device names", ".config/atuin-ar"),
                          ("ac", "agent-config's device name and per-device file list", ".config/agent-config"),
                          ("acstate", "agent-config's sync log and backups (files as they were before sync changed them)",
                           ".local/state/agent-config")):
         if os.path.exists(os.path.join(home, rel)):
-            out.append((i, f"{what}  ~/{rel}", os.path.join(home, rel), False))
+            out.append(Data(i, f"{what}  ~/{rel}", os.path.join(home, rel), False))
     for i, what, ns in (("kv-ar", "hidden-session marks", "ar"),
                         ("kv-ac", "the configs and skills agent-config stores", "agent-config")):
         n = len(kv_keys(ns))
         if n:
-            out.append((i, f"{what}, in Atuin's sync for all your devices ({n} entries)", ns, True))
+            out.append(Data(i, f"{what}, in Atuin's sync for all your devices ({n} entries)", ns, True))
     return out
 
 def uninstall():
-    """The uninstall flow. Returns the menu to go back to (None when done or nothing to do)."""
     tty = open("/dev/tty")
     def pause(msg):
         print(msg + "\n\nPress Enter to close.", flush=True); tty.readline()
@@ -1139,23 +1087,23 @@ def uninstall():
         return "options" if os.environ.get("AR_SOCK") else None
     never = ("Never touched: Atuin and your sessions, your agents' own configs and skills (~/.claude, "
              "~/.codex, ~/.pi), fzf.")
-    local = [d for d in data if not d[3]]
+    local = [d for d in data if not d.synced]
     how = choose("Uninstall ar", [
         ("Remove ar, keep my settings and data (recommended)", "keep"),
         ("Remove ar and its settings on this device", "local"),
         ("Choose what to remove…", "pick"),
         ("Cancel", "cancel")],
-        header="Removes " + ", ".join(p[0] for p in parts) + ".\n" + never)
+        header="Removes " + ", ".join(p.what for p in parts) + ".\n" + never)
     if how in (None, "cancel"):
         return "options" if os.environ.get("AR_SOCK") else None
     if how == "keep":
         drop = []
     elif how == "local":
         drop = local
-    else:  # pick: each item is kept until Enter switches it to remove
+    else:
         marked = set()
         while True:
-            rows = [("Continue  →", "go")] + [(("✕ remove   " if d[0] in marked else "  keep     ") + d[1], d[0])
+            rows = [("Continue  →", "go")] + [(("✕ remove   " if d.id in marked else "  keep     ") + d.what, d.id)
                                               for d in data] + [("Cancel", "cancel")]
             c = choose("Uninstall ar › what to remove", rows,
                        header="Enter switches an item between keep and remove. Everything starts as keep.")
@@ -1164,17 +1112,17 @@ def uninstall():
             if c == "go":
                 break
             marked ^= {c}
-        drop = [d for d in data if d[0] in marked]
-    if any(d[3] for d in drop):  # synced data: a second, separate confirmation
+        drop = [d for d in data if d.id in marked]
+    if any(d.synced for d in drop):
         sure = choose("Delete from sync for ALL your devices?", [
             ("No, keep it in sync (my other devices still use it)", "no"),
             ("Yes, delete it for every device", "yes")],
-            header="\n".join(d[1] for d in drop if d[3]) + "\nYour other devices lose this too. It can't be undone.")
+            header="\n".join(d.what for d in drop if d.synced) + "\nYour other devices lose this too. It can't be undone.")
         if sure != "yes":
-            drop = [d for d in drop if not d[3]]
+            drop = [d for d in drop if not d.synced]
     keep = [d for d in data if d not in drop]
-    summary = ("Will remove:\n" + "".join(f"  • {p[0]}\n" for p in parts) + "".join(f"  • {d[1]}\n" for d in drop)
-               + ("Will keep:\n" + "".join(f"  • {d[1]}\n" for d in keep) if keep else "")
+    summary = ("Will remove:\n" + "".join(f"  • {p.what}\n" for p in parts) + "".join(f"  • {d.what}\n" for d in drop)
+               + ("Will keep:\n" + "".join(f"  • {d.what}\n" for d in keep) if keep else "")
                + (f"This git checkout stays: {HERE}\n" if git else "") + never)
     if choose("Uninstall ar?", [("Uninstall", "go"), ("Cancel", "cancel")], header=summary) != "go":
         return "options" if os.environ.get("AR_SOCK") else None
@@ -1183,7 +1131,7 @@ def uninstall():
     def step(what, fn):
         try:
             fn(); done.append("✓ removed " + what)
-        except Exception as e:  # keep going: one failure shouldn't leave the rest half-done
+        except Exception as e:
             done.append(f"✕ {what}: {e}")
     def unalias(path):
         shutil.copy2(path, path + ".before-ar-uninstall")
@@ -1201,9 +1149,9 @@ def uninstall():
         keys = kv_keys(ns)
         for i in range(0, len(keys), 100):
             subprocess.run([ATUIN, "kv", "delete", "-n", ns] + keys[i:i + 100], check=True, capture_output=True, stdin=subprocess.DEVNULL)
-        subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL, timeout=120)  # so the other devices get it
+        subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     run = {"file": os.remove, "alias": unalias, "launchd": launchd, "systemd": systemd, "dir": shutil.rmtree}
-    for what, kind, path in sorted(parts, key=lambda p: p[1] == "dir"):  # the program's own folder last
+    for what, kind, path in sorted(parts, key=lambda p: p.kind == "dir"):
         step(what, lambda: run[kind](path))
     for i, what, where, synced in drop:
         step(what, (lambda: kv_clear(where)) if synced else (lambda: shutil.rmtree(where)))
@@ -1215,20 +1163,19 @@ def uninstall():
     return None
 
 def choose(label, items, header=""):
-    """A one-off list (label<TAB>value rows shown by label); returns the value or None."""
     p = subprocess.run(["fzf", "--height=~50%", "--layout=reverse", "--border=rounded", "--no-info",
                         f"--border-label= {label} "] + (["--header", header] if header else []) + [ "--delimiter=\t", "--with-nth=1", "--accept-nth=2",
                         "--bind=ctrl-g:ignore", "--footer=enter choose · esc cancel"],
                        input="\n".join(f"{a}\t{b}" for a, b in items), stdout=subprocess.PIPE, text=True)
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
 
+Plan = __import__("collections").namedtuple("Plan", "agent model effort args name")
+
 def plan(picker, chosen, ask=False, fork=False, interactive=True):
-    """-> (agent, model, effort, atuin args) for resuming or forking a thread, or None when
-    cancelled. ask: choose agent, model and effort now (Alt+Enter, or "ask each time")."""
     t, o = picker.by_id[chosen], picker.opts
     own = t["harness"]
     agent = own if fork else o["agent"]
-    if agent == "ask" and not interactive: agent = "same"  # Ctrl+Y can't ask
+    if agent == "ask" and not interactive: agent = "same"
     if ask or agent == "ask":
         agent = own if fork else choose("Resume in", [(f"{AGENTS.get(own, own)} (the thread's own)", own)]
                                         + [(AGENTS[h], h) for h in installed_agents() if h != own])
@@ -1246,13 +1193,11 @@ def plan(picker, chosen, ask=False, fork=False, interactive=True):
     other = agent != own
     args = [ATUIN, "resume"] + (["--fork"] if fork else ["--in", agent] if other else []) \
         + ([] if o["sync"] or other or fork else ["--as-is"]) + [chosen]  # atuin refuses --as-is with --in
-    # Start the agent with the thread's name (where it takes one), so its terminal title, and Rex's
-    # tab, show the session's name from the first frame instead of "Claude Code ~/folder".
     name = (t.get("title") or "").strip() if agent in NAME_FLAG else ""
     if interactive:
         args = settle_branch(args)
         if not args: return None
-    return agent, model, effort, args, ("" if JUNK_TITLE.match(name) else name)
+    return Plan(agent, model, effort, args, "" if JUNK_TITLE.match(name) else name)
 
 # When Atuin can't simply catch a thread up (it went another way here, this copy has messages sync
 # hasn't got, the agent has it open here, ...), `atuin resume --print` writes nothing and fails with
@@ -1266,18 +1211,14 @@ SWITCH_NOTE = re.compile(r"--switch(?: --branch '?([^`'\s]+)'?)?` switches this 
 BRANCH_LINE = re.compile(r"^  (\S+)  (\S.*?) · (.+?) · (\d+) msgs", re.M)
 
 def branch_owner(host, here):
-    """Atuin's name for a branch's machine (`this machine`, `@3f9a12bc`) as ar shows devices."""
     return here if host == "this machine" else device_name(host[1:]) if host.startswith("@") else host
 
 def settle_branch(args):
-    """Atuin won't pick between two versions of a thread, or resume one it can't catch up: ask what
-    to do instead, from the commands its note offers. Its --print refuses before writing anything,
-    so this check is read-only."""
     if any(a in args for a in ("--in", "--fork", "--as-is", "--switch")):
         return args
     p = subprocess.run(args[:2] + ["--print"] + args[2:], capture_output=True, stdin=subprocess.DEVNULL, text=True)
     if p.returncode == 0 or AS_IS_NOTE not in p.stderr:
-        return args  # resumable, or an error the menu can't help with: Atuin shows it
+        return args
     note = p.stderr
     reason = note[:note.index(AS_IS_NOTE)].rstrip(": \n").splitlines()[-1]
     reason = re.sub(r"^(?:Error:\s*)?(?:can't resume \S+: )?", "", reason)
@@ -1293,7 +1234,7 @@ def settle_branch(args):
     else:
         title = reason
     items = []
-    if switch:  # same session, in place; if Atuin then refuses, the same conversation as a new one
+    if switch:
         items.append((f"Continue from {there}'s latest (recommended)", "switch\t" + (switch.group(1) or "")))
     elif fork:
         items.append((f"Continue from {there}'s latest, as a new session (recommended)",
@@ -1312,19 +1253,17 @@ def settle_branch(args):
     if how == "as-is":
         return args[:2] + ["--as-is"] + args[2:]
     if how == "switch":
-        # Switch while ar is on screen; if Atuin refuses, fork from the same branch instead.
         p = subprocess.run(args[:2] + ["--print", "--switch"] + branch + args[2:], capture_output=True, stdin=subprocess.DEVNULL, text=True)
         if p.returncode == 0:
             return args
         if not sel and switch.group(2).startswith("@"):
-            branch = ["--branch", switch.group(2)]  # the branch Atuin would have switched to
+            branch = ["--branch", switch.group(2)]
     return args[:2] + ["--fork"] + branch + args[2:]
 
 NAME_FLAG = {"claude-code": " --name ", "pi": " --name "}  # Codex has no flag to name a session
 
 def command(agent, model, effort, args, name=""):
-    """The agent's own command line: Atuin builds it (cd + its template), then the model is
-    swapped and the effort added. Note --print with --in or --fork writes the new session."""
+    """Atuin's `resume --print` with --in or --fork writes the new session, so call this once per resume."""
     p = subprocess.run(args[:2] + ["--print"] + args[2:], stdout=subprocess.PIPE, text=True)
     cmd = (p.stdout.strip().splitlines() or [""])[-1]
     if p.returncode != 0 or not cmd: return None
@@ -1340,14 +1279,12 @@ def run(agent, model, effort, args, name=""):
     os.execv("/bin/sh", ["sh", "-c", exec_last(cmd)])
 
 def exec_last(cmd):
-    """Atuin's command is "cd -- DIR && agent ...": exec the agent so the shell steps aside and the
-    agent is the terminal's own process. Rex names a tab from the title only when the agent set it."""
+    """Rex names a tab from the title only when the agent set it, so the agent must replace the shell (exec)."""
     m = re.match(r"(cd -- (?:'(?:[^']|'\\'')*'|\S+) && )(.*)$", cmd, re.S)
     head, rest = (m.group(1), m.group(2)) if m else ("", cmd)
     return cmd if rest.startswith("exec ") else head + "exec " + rest
 
 def copy_text(text):
-    """Put text on the clipboard: the system's tool, else OSC 52 through the terminal."""
     for tool in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(tool[0]) and (tool[0] != "wl-copy" or os.environ.get("WAYLAND_DISPLAY")) \
                 and (tool[0] != "xclip" or os.environ.get("DISPLAY")):
@@ -1358,7 +1295,6 @@ def copy_text(text):
         tty.write("\033]52;c;" + base64.b64encode(text.encode()).decode() + "\a")
 
 def remove_stale():
-    """Delete temp folders left by pickers that were killed (their socket no longer answers)."""
     base = tempfile.gettempdir()
     for name in os.listdir(base):
         if not name.startswith("atuin-ar-"): continue
@@ -1399,7 +1335,7 @@ def main(argv):
 
     picker = Picker(push)
 
-    def pull():  # sessions finished on another device since its last sync show up without waiting for the timer
+    def pull():
         picker.syncing = True
         try:
             subprocess.run([ATUIN, "sync"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -1408,7 +1344,7 @@ def main(argv):
             pass
         finally:
             picker.syncing = False
-        push(None)  # redraw the session list if it's open; Home's watcher picks up the new status itself
+        push(None)
     threading.Thread(target=pull, daemon=True).start()
 
     class Handler(socketserver.StreamRequestHandler):
@@ -1416,13 +1352,16 @@ def main(argv):
             line = self.rfile.readline().decode()
             with picker.lock:
                 out = picker.handle(line)
-            self.wfile.write(out.encode())
+            try:
+                self.wfile.write(out.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # fzf stops waiting for a reply it no longer needs (a newer keystroke replaced it)
 
     server = socketserver.ThreadingUnixStreamServer(sock, Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = dict(os.environ, AR_SOCK=sock, FZF_API_KEY=key)
-    os.environ["AR_SOCK"] = sock  # the Options menu, when opened from Home, runs in this process
+    os.environ["AR_SOCK"] = sock
     chosen_plan = None
     screen = "sessions" if query or direct else picker.opts["start"]
     try:
@@ -1440,12 +1379,11 @@ def main(argv):
     finally:
         server.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
-    if picker.opts["remember"]:  # keep this run's sort and filters for the next one
+    if picker.opts["remember"]:
         save_options(dict(picker.opts, state=picker.state))
     return run(*chosen_plan) if chosen_plan else 0
 
 def configs_status():
-    """One line for Home: sync state and when it last ran (agent-config writes conflicts.json each sync)."""
     if not os.access(AGENT_CONFIG, os.X_OK): return "not set up (agent-config)"
     f = os.path.expanduser("~/.local/state/agent-config/conflicts.json")
     try:
@@ -1455,9 +1393,8 @@ def configs_status():
     return (f"✕ {n} conflict" + ("s" if n > 1 else "") if n else "● synced") + " · " + short_time(at, datetime.now().astimezone())
 
 def sessions_status(picker):
-    """One line for Home: thread count, and when Atuin last synced (its meta.db, read-only)."""
     n = f"{len(picker.by_id)} threads"
-    if getattr(picker, "syncing", False): return n + " · ↻ syncing…"
+    if picker.syncing: return n + " · ↻ syncing…"
     try:
         db = sqlite3.connect("file:" + os.path.expanduser("~/.atuin/data/meta.db") + "?mode=ro", uri=True)
         at = when(db.execute("select value from meta where key = 'last_sync_time'").fetchone()[0].replace("Z", "+00:00"))
@@ -1467,7 +1404,6 @@ def sessions_status(picker):
     return n + " · " + ("● synced · " if now - at < timedelta(hours=1) else "◌ last sync ") + short_time(at, now)
 
 def post(sock, key, action):
-    """Ask a running fzf to do something (its --listen socket, protected by an API key)."""
     body = action.encode()
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -1476,15 +1412,13 @@ def post(sock, key, action):
                       "\r\nConnection: close\r\n\r\n".encode() + body)
             s.recv(1024)
     except OSError:
-        pass  # fzf already closed, or not listening yet
+        pass
 
 def hub_rows(picker):
     status = {"sessions": sessions_status(picker), "configs": configs_status(), "options": ""}
     return "\n".join(f"{sid}\t  {title:<18}  \033[2m{desc:<50}\033[0m  {status[sid]}" for sid, title, desc in SECTIONS)
 
 def hub(picker, sock, key, env):
-    """Home: pick a section. Returns the section, or "quit". While it's open, the status column
-    is checked every 2 s and redrawn when a sync (or the passing time) changes it."""
     k = keys(picker.opts)
     rows = hub_rows(picker)
     stop = threading.Event()
@@ -1503,14 +1437,13 @@ def hub(picker, sock, key, env):
          "--highlight-line", "--no-info", "--delimiter=\t", "--with-nth=2..", "--bind=ctrl-g:ignore",
          "--footer=" + f"{k['hub.open']} open · ↑/↓ move · {k['hub.quit']} quit",
          "--bind", k["hub.open"] + ":become(printf 'open\\t%s\\n' {1})",
-         "--bind", k["hub.quit"] + ":become(printf 'quit\\n')"] + unbound(k, "hub"),
+         "--bind", k["hub.quit"] + ":become(printf 'quit\\n')"] + ignore_unused_enter_esc(k, "hub"),
         input=rows, stdout=subprocess.PIPE, text=True, env=env)
     stop.set()
     out = p.stdout.strip().split("\t")
     return out[1] if p.returncode == 0 and out[0] == "open" and len(out) > 1 else "quit"
 
 def configs(opts):
-    """The agent-config browser. Its back key returns 0 (back to Home); Ctrl+C quits ar."""
     if not os.access(AGENT_CONFIG, os.X_OK): return "hub"
     k = keys(opts)
     p = subprocess.run([AGENT_CONFIG, "view"] + [f"{a}={k['configs.' + a]}" for a in ("edit", "sync", "refresh")]
@@ -1518,7 +1451,6 @@ def configs(opts):
     return "hub" if p.returncode == 0 else "quit"
 
 def sessions_footer(picker):
-    """The AI sessions key hints; show hidden carries its current state, (on) or (off)."""
     k = keys(picker.opts)
     return (f"type to search · \"phrase\" · agent: m: b: dev: · {k['sessions.inspect']} inspect · {k['back']} home\n"
             f"{k['sessions.resume']} resume · {k['sessions.resume_as']} resume as… · {k['sessions.fork']} fork · "
@@ -1527,11 +1459,10 @@ def sessions_footer(picker):
             f"{k['sessions.hide']} hide · {k['sessions.showhidden']} show hidden ({'on' if picker.show_hidden else 'off'})")
 
 def sessions(picker, query, refresh, fzf_sock, env):
-    """The thread list. Returns (next screen, query, plan to run)."""
-    while True:  # back here when a chooser after Enter is cancelled
+    while True:
         k = keys(picker.opts)
         def act(name): return f"become(printf '{name}\\t%s\\t%s\\n' {{1}} {{q}})"
-        closed = "transform(" + shell_ask("uninstalled") + ")"  # abort when a menu uninstalled ar
+        closed = "transform(" + shell_ask("uninstalled") + ")"
         fzf = subprocess.run(
             ["fzf", "--read0", "--ansi", "--layout=reverse", "--gap", "--highlight-line",
              "--delimiter=\t", "--with-nth=2..", "--no-sort", "--disabled", "--query", query,
@@ -1549,17 +1480,17 @@ def sessions(picker, query, refresh, fzf_sock, env):
              "--preview", f"{ATUIN} threads show {{1}} --style plain",
              "--preview-window=right,55%,wrap" + ("" if picker.opts["preview"] else ",hidden"),
              "--bind", k["sessions.inspect"] + ":toggle-preview", "--bind=ctrl-g:ignore",
-             "--bind", f"{k['sessions.sort']}:execute({ME} --menu sort)+{closed}+" + refresh,
-             "--bind", f"{k['sessions.filter']}:execute({ME} --menu filter)+{closed}+" + refresh,
-             "--bind", f"{k['sessions.options']}:execute({ME} --menu options)+{closed}+" + refresh,
+             "--bind", f"{k['sessions.sort']}:execute({MENU_COMMAND} --menu sort)+{closed}+" + refresh,
+             "--bind", f"{k['sessions.filter']}:execute({MENU_COMMAND} --menu filter)+{closed}+" + refresh,
+             "--bind", f"{k['sessions.options']}:execute({MENU_COMMAND} --menu options)+{closed}+" + refresh,
              "--bind", k["sessions.refresh"] + ":execute-silent(" + shell_ask("refresh") + ")+" + refresh,
              "--bind", k["sessions.reset"] + ":execute-silent(" + shell_ask("reset") + ")+" + refresh]
-            + unbound(k, "sessions"),
+            + ignore_unused_enter_esc(k, "sessions"),
             input="\0".join(picker.rows(query)) + "\0", stdout=subprocess.PIPE, text=True, env=env)
         action, chosen, query = (fzf.stdout.rstrip("\n").split("\t", 2) + ["", "", ""])[:3] \
             if fzf.returncode == 0 else ("quit", "", query)
         if action in ("quit", "back"): return ("hub" if action == "back" else "quit"), query, None
-        if not chosen.strip(): continue  # nothing highlighted (empty list)
+        if not chosen.strip(): continue
         p = plan(picker, chosen.strip(), ask=action == "ask", fork=action == "fork")
         if p: return "quit", query, p
 
