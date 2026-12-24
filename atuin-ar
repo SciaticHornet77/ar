@@ -151,7 +151,7 @@ def atuin_model(harness):
     return m.group(1) if m else None
 
 # shortcut: Claude Code has no command that lists models, so Anthropic's are listed here; update with new releases.
-ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+ANTHROPIC_MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"]
 PI_CACHE = os.path.expanduser("~/.cache/atuin-ar/pi-models.txt")
 
 def codex_models():
